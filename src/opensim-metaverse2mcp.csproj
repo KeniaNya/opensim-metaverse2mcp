@@ -7,6 +7,7 @@
     <Nullable>enable</Nullable>
     <!-- Set to 'true' to use local LibreMetaverse Git instead of NuGet packages -->
     <UseLibreMetaverseGit>false</UseLibreMetaverseGit>
+    <ServerGarbageCollector>false</ServerGarbageCollector>
   </PropertyGroup>
 
   <ItemGroup Condition="'$(UseLibreMetaverseGit)' != 'true'">
