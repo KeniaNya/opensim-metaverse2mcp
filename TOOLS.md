@@ -214,11 +214,12 @@ Social/friends notes:
 
 Signals notes:
 - Discovery runs on channel `-44448888`; the bot broadcasts `1|AYT` when entering a region and then periodically.
-- Object discovery replies are accepted only as IM envelopes in this form: `_SIGNALS_:<version>|IAH|<uri>`.
-- `signals_nearby` returns cached discoveries for the current simulator (and optional owner/radius filters) with sender/protocol/URI/object/region/position metadata.
-- `signals_nearby` response object rows do not include `OwnerId`.
-- `signals_description` for `chat://` URIs sends `SIGNALS.json`/`SIGNALS.md` request text on the target channel, then waits for `_SIGNALS_:<version>|SIG|<textContent>` from the requested sender.
-- While waiting for chat description replies, non-prefixed messages and non-`SIG` envelopes are ignored until timeout.
+- Object `IAH` replies are accepted as `_SIGNALS_:<version>|IAH|<uri>` envelopes over object IM or targeted local chat.
+- Discovery cache entries are keyed by object UUID. For object IM, OpenSim exposes the object UUID in `IMSessionID` while `FromAgentID` is commonly the owner; local chat exposes the object UUID in `SourceID`.
+- `signals_nearby` returns cached discoveries for the current simulator (and optional owner/radius filters), including `ObjectId`, `OwnerId`, protocol, URI, object, region, and position metadata. Multiple objects with the same owner remain separate entries.
+- `signals_description(objectId)` uses the `ObjectId` returned by `signals_nearby` to select the cached object.
+- `signals_description` for `chat://` URIs sends `SIGNALS.json`/`SIGNALS.md` request text on the target channel, then waits for `_SIGNALS_:<version>|SIG|<textContent>` from that same object UUID; an owner UUID is not used as the correlation key.
+- While waiting for chat description replies, non-prefixed messages, non-`SIG` envelopes, and messages from other object UUIDs are ignored until timeout.
 
 Chat notes:
 - `chat` accepts optional `chatType` (case-insensitive) and defaults to `Normal`.
@@ -732,5 +733,3 @@ Tip: call `env_get_region` or `env_get_legacy` first and use the returned `Paylo
 ## Health endpoint
 
 - `GET /healthz` returns runtime status plus bot location.
-
-````

@@ -17,8 +17,8 @@ internal sealed partial class BotSession
     private static readonly TimeSpan SignalsChatDescriptionTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan SignalsHttpDescriptionTimeout = TimeSpan.FromSeconds(10);
 
-    private readonly ConcurrentDictionary<UUID, SignalDiscoveryCacheEntry> _signalsDiscoveryBySender = new();
-    private readonly ConcurrentDictionary<UUID, PendingSignalsDescriptionRequest> _pendingSignalsDescriptionBySender = new();
+    private readonly ConcurrentDictionary<UUID, SignalDiscoveryCacheEntry> _signalsDiscoveryByObject = new();
+    private readonly ConcurrentDictionary<UUID, PendingSignalsDescriptionRequest> _pendingSignalsDescriptionByObject = new();
     private readonly HttpClient _signalsHttpClient = new();
     private readonly object _signalsDiscoveryScheduleLock = new();
     private readonly Random _signalsRandom = new();
@@ -58,11 +58,11 @@ internal sealed partial class BotSession
 
     private void PruneSignalsCache(DateTimeOffset nowUtc)
     {
-        foreach (var pair in _signalsDiscoveryBySender)
+        foreach (var pair in _signalsDiscoveryByObject)
         {
             if (nowUtc - pair.Value.LastHeardUtc > SignalsCacheMaxAge)
             {
-                _signalsDiscoveryBySender.TryRemove(pair.Key, out _);
+                _signalsDiscoveryByObject.TryRemove(pair.Key, out _);
             }
         }
     }
@@ -71,7 +71,7 @@ internal sealed partial class BotSession
     {
         if (clearCache)
         {
-            _signalsDiscoveryBySender.Clear();
+            _signalsDiscoveryByObject.Clear();
         }
 
         lock (_signalsDiscoveryScheduleLock)
@@ -152,50 +152,60 @@ internal sealed partial class BotSession
         return TimeSpan.FromSeconds(Math.Max(5d, floorSeconds - randomizedReduction));
     }
 
-    private void TryProcessSignalsIngress(GridClient client, ChatEventArgs e, string text)
+    private bool TryProcessSignalsIngress(GridClient client, ChatEventArgs e, string text)
     {
         if (e.SourceType != ChatSourceType.Object || e.SourceID == UUID.Zero)
         {
-            return;
+            return false;
         }
 
         // Chat-based description fetch waits for a Signals SIG envelope response
-        // from the requested sender. Non-SIG chat remains eligible for IAH parsing below.
-        if (_pendingSignalsDescriptionBySender.TryGetValue(e.SourceID, out var pending))
+        // from the requested object. Non-SIG chat remains eligible for IAH parsing below.
+        if (TryParseSignalsSigEnvelope(text, out var contentText))
         {
-            if (TryParseSignalsSigEnvelope(text, out var contentText))
+            if (_pendingSignalsDescriptionByObject.TryGetValue(e.SourceID, out var pending))
             {
                 pending.Response.TrySetResult(contentText);
-                return;
             }
+
+            return true;
         }
 
         if (!text.StartsWith(SignalsIahPrefix, StringComparison.OrdinalIgnoreCase))
         {
-            return;
+            return false;
         }
 
         if (!TryParseSignalsPrefixedIahPayload(text, out var protocolVersion, out var uri))
         {
-            return;
+            Console.WriteLine($"[signals] ignored malformed prefixed Signals chat from {e.FromName}, object={e.SourceID}.");
+            return true;
         }
 
         UpsertSignalsDiscoveryEntry(
             client,
             e.SourceID,
-            UUID.Zero,
+            e.OwnerID,
             e.FromName,
             e.Position,
             e.Simulator,
             protocolVersion,
             uri);
 
-        Console.WriteLine($"[signals] received prefixed IAH chat from {e.FromName} [{e.SourceID}] uri={uri}");
+        Console.WriteLine($"[signals] received prefixed IAH chat from {e.FromName} object={e.SourceID} owner={e.OwnerID} uri={uri}");
+        return true;
     }
 
-    private bool TryProcessSignalsInstantIngress(GridClient client, UUID sourceId, string fromName, Vector3 position, string text)
+    private bool TryProcessSignalsInstantIngress(
+        GridClient client,
+        UUID objectId,
+        UUID transportSenderId,
+        string fromName,
+        Vector3 position,
+        Simulator? simulator,
+        string text)
     {
-        if (sourceId == UUID.Zero || sourceId == client.Self.AgentID)
+        if (objectId == UUID.Zero)
         {
             return false;
         }
@@ -205,10 +215,11 @@ internal sealed partial class BotSession
             return false;
         }
 
-        // chat:// description responses can arrive via IM as SIG envelopes.
+        // For MessageFromObject, IMSessionID carries the object UUID while
+        // FromAgentID is the object's owner UUID on OpenSim.
         if (TryParseSignalsSigEnvelope(text, out var sigContent))
         {
-            if (_pendingSignalsDescriptionBySender.TryGetValue(sourceId, out var pending))
+            if (_pendingSignalsDescriptionByObject.TryGetValue(objectId, out var pending))
             {
                 pending.Response.TrySetResult(sigContent);
             }
@@ -218,27 +229,27 @@ internal sealed partial class BotSession
 
         if (!TryParseSignalsPrefixedIahPayload(text, out var protocolVersion, out var uri))
         {
-            Console.WriteLine($"[signals] ignored malformed prefixed Signals IM from {fromName} [{sourceId}].");
+            Console.WriteLine($"[signals] ignored malformed prefixed Signals IM from {fromName} [{transportSenderId}], object={objectId}.");
             return true;
         }
 
         UpsertSignalsDiscoveryEntry(
             client,
-            sourceId,
-            UUID.Zero,
+            objectId,
+            transportSenderId,
             fromName,
             position,
-            client.Network.CurrentSim,
+            simulator ?? client.Network.CurrentSim,
             protocolVersion,
             uri);
 
-        Console.WriteLine($"[signals] received prefixed IAH IM from {fromName} [{sourceId}] uri={uri}");
+        Console.WriteLine($"[signals] received prefixed IAH IM from {fromName} object={objectId} owner={transportSenderId} uri={uri}");
         return true;
     }
 
     private void UpsertSignalsDiscoveryEntry(
         GridClient client,
-        UUID sourceId,
+        UUID objectId,
         UUID ownerId,
         string fromName,
         Vector3 position,
@@ -254,7 +265,7 @@ internal sealed partial class BotSession
         var regionName = simulator?.Name ?? client.Network.CurrentSim?.Name ?? string.Empty;
         var regionHandle = simulator?.Handle ?? client.Network.CurrentSim?.Handle ?? 0UL;
 
-        var matched = FindPrimInKnownSims(client, sourceId);
+        var matched = FindPrimInKnownSims(client, objectId);
         if (matched != null)
         {
             var (sim, prim) = matched.Value;
@@ -269,11 +280,11 @@ internal sealed partial class BotSession
             regionHandle = sim.Handle;
         }
 
-        _signalsDiscoveryBySender.AddOrUpdate(
-            sourceId,
+        _signalsDiscoveryByObject.AddOrUpdate(
+            objectId,
             _ => new SignalDiscoveryCacheEntry
             {
-                SenderId = sourceId,
+                ObjectId = objectId,
                 ProtocolVersion = protocolVersion,
                 Uri = uri,
                 LastHeardUtc = nowUtc,
@@ -470,7 +481,7 @@ internal sealed partial class BotSession
             }
 
             var botPosition = client.Self.SimPosition;
-            var rows = _signalsDiscoveryBySender.Values
+            var rows = _signalsDiscoveryByObject.Values
                 .Where(entry => entry.RegionHandle != 0UL
                     ? entry.RegionHandle == currentSim.Handle
                     : string.Equals(entry.RegionName, currentSim.Name, StringComparison.OrdinalIgnoreCase))
@@ -479,7 +490,8 @@ internal sealed partial class BotSession
                 {
                     var distance = Vector3.Distance(botPosition, entry.Position);
                     return new SignalNearbyObjectInfo(
-                        SenderId: entry.SenderId.ToString(),
+                        ObjectId: entry.ObjectId.ToString(),
+                        OwnerId: entry.OwnerId.ToString(),
                         ProtocolVersion: entry.ProtocolVersion,
                         Uri: entry.Uri,
                         ObjectName: entry.ObjectName,
@@ -495,7 +507,7 @@ internal sealed partial class BotSession
                 .Where(entry => !radiusFilter.HasValue || entry.DistanceMeters <= radiusFilter.Value)
                 .OrderBy(entry => entry.DistanceMeters)
                 .ThenBy(entry => entry.ObjectName ?? string.Empty, StringComparer.OrdinalIgnoreCase)
-                .ThenBy(entry => entry.SenderId, StringComparer.OrdinalIgnoreCase)
+                .ThenBy(entry => entry.ObjectId, StringComparer.OrdinalIgnoreCase)
                 .ToArray();
 
             var payload = new
@@ -520,25 +532,25 @@ internal sealed partial class BotSession
         }, cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task<DataToolResult> SignalsDescriptionAsync(string objectSenderId, CancellationToken cancellationToken)
+    public async Task<DataToolResult> SignalsDescriptionAsync(string objectId, CancellationToken cancellationToken)
     {
-        if (string.IsNullOrWhiteSpace(objectSenderId))
+        if (string.IsNullOrWhiteSpace(objectId))
         {
-            return DataToolResult.FailResult("objectSenderId must be a valid non-zero UUID.");
+            return DataToolResult.FailResult("objectId must be a valid non-zero UUID.");
         }
 
-        if (!UUID.TryParse(objectSenderId.Trim(), out var senderId) || senderId == UUID.Zero)
+        if (!UUID.TryParse(objectId.Trim(), out var parsedObjectId) || parsedObjectId == UUID.Zero)
         {
-            return DataToolResult.FailResult("objectSenderId must be a valid non-zero UUID.");
+            return DataToolResult.FailResult("objectId must be a valid non-zero UUID.");
         }
 
         return await ExecuteLockedAsync(async (client, token) =>
         {
             PruneSignalsCache(DateTimeOffset.UtcNow);
 
-            if (!_signalsDiscoveryBySender.TryGetValue(senderId, out var cached))
+            if (!_signalsDiscoveryByObject.TryGetValue(parsedObjectId, out var cached))
             {
-                return DataToolResult.FailResult("No cached Signals discovery entry found for objectSenderId. Call signals_nearby first.");
+                return DataToolResult.FailResult("No cached Signals discovery entry found for objectId. Call signals_nearby first.");
             }
 
             if (!Uri.TryCreate(cached.Uri, UriKind.Absolute, out var uri))
@@ -549,12 +561,12 @@ internal sealed partial class BotSession
             var scheme = uri.Scheme.ToLowerInvariant();
             if (scheme == "http" || scheme == "https")
             {
-                return await FetchSignalsDescriptionOverHttpAsync(client, senderId, cached, uri, token).ConfigureAwait(false);
+                return await FetchSignalsDescriptionOverHttpAsync(client, parsedObjectId, cached, uri, token).ConfigureAwait(false);
             }
 
             if (scheme == "chat")
             {
-                return await FetchSignalsDescriptionOverChatAsync(client, senderId, cached, uri, token).ConfigureAwait(false);
+                return await FetchSignalsDescriptionOverChatAsync(client, parsedObjectId, cached, uri, token).ConfigureAwait(false);
             }
 
             return DataToolResult.FailResult($"Unsupported signals URI scheme '{uri.Scheme}'.");
@@ -563,7 +575,7 @@ internal sealed partial class BotSession
 
     private async Task<DataToolResult> FetchSignalsDescriptionOverHttpAsync(
         GridClient client,
-        UUID senderId,
+        UUID objectId,
         SignalDiscoveryCacheEntry cached,
         Uri uri,
         CancellationToken cancellationToken)
@@ -586,7 +598,7 @@ internal sealed partial class BotSession
 
             var payload = new
             {
-                senderId = senderId.ToString(),
+                objectId = objectId.ToString(),
                 protocolVersion = cached.ProtocolVersion,
                 uri = cached.Uri,
                 transport = uri.Scheme.ToLowerInvariant(),
@@ -606,7 +618,7 @@ internal sealed partial class BotSession
 
     private async Task<DataToolResult> FetchSignalsDescriptionOverChatAsync(
         GridClient client,
-        UUID senderId,
+        UUID objectId,
         SignalDiscoveryCacheEntry cached,
         Uri uri,
         CancellationToken cancellationToken)
@@ -624,9 +636,9 @@ internal sealed partial class BotSession
         }
 
         var pending = new PendingSignalsDescriptionRequest(requestResource, chatChannel);
-        if (!_pendingSignalsDescriptionBySender.TryAdd(senderId, pending))
+        if (!_pendingSignalsDescriptionByObject.TryAdd(objectId, pending))
         {
-            return DataToolResult.FailResult("A Signals chat description request is already in-flight for this object sender.");
+            return DataToolResult.FailResult("A Signals chat description request is already in-flight for this object.");
         }
 
         try
@@ -639,7 +651,7 @@ internal sealed partial class BotSession
 
             var payload = new
             {
-                senderId = senderId.ToString(),
+                objectId = objectId.ToString(),
                 protocolVersion = cached.ProtocolVersion,
                 uri = cached.Uri,
                 transport = "chat",
@@ -658,7 +670,7 @@ internal sealed partial class BotSession
         }
         finally
         {
-            _pendingSignalsDescriptionBySender.TryRemove(senderId, out _);
+            _pendingSignalsDescriptionByObject.TryRemove(objectId, out _);
         }
     }
 
@@ -666,7 +678,7 @@ internal sealed partial class BotSession
 
 internal sealed class SignalDiscoveryCacheEntry
 {
-    public UUID SenderId { get; set; } = UUID.Zero;
+    public UUID ObjectId { get; set; } = UUID.Zero;
     public string ProtocolVersion { get; set; } = string.Empty;
     public string Uri { get; set; } = string.Empty;
     public UUID OwnerId { get; set; } = UUID.Zero;
@@ -679,7 +691,8 @@ internal sealed class SignalDiscoveryCacheEntry
 }
 
 internal sealed record SignalNearbyObjectInfo(
-    string SenderId,
+    string ObjectId,
+    string OwnerId,
     string ProtocolVersion,
     string Uri,
     string? ObjectName,

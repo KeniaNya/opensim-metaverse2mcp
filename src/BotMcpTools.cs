@@ -21,12 +21,12 @@ internal sealed class BotMcpTools
         return _bot.SignalsNearbyAsync(agentUuid, radius, cancellationToken);
     }
 
-    [McpServerTool(Name = "signals_description"), Description("Fetch protocol/schema description for a discovered signal-capable object by sender UUID.")]
+    [McpServerTool(Name = "signals_description"), Description("Fetch protocol/schema description for a discovered signal-capable object by object UUID.")]
     public Task<DataToolResult> SignalsDescription(
-        [Description("Object sender UUID as returned by signals_nearby.")] string objectSenderId,
+        [Description("Object UUID as returned in ObjectId by signals_nearby.")] string objectId,
         CancellationToken cancellationToken = default)
     {
-        return _bot.SignalsDescriptionAsync(objectSenderId, cancellationToken);
+        return _bot.SignalsDescriptionAsync(objectId, cancellationToken);
     }
 
     private readonly BotSession _bot;
@@ -2038,7 +2038,7 @@ internal sealed class BotMcpTools
         [Description("Target group UUID.")] string groupId,
         [Description("True to share with group permissions (group mask all); false to clear group share unless deeding.")] bool shareWithGroup,
         [Description("True to request deed to group (requires group-share permissions and sufficient rights).") ] bool deedToGroup,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken = default)
     {
         return _bot.SetPrimGroupOwnershipAsync(localIdsCsv, groupId, shareWithGroup, deedToGroup, cancellationToken);
     }
@@ -2973,7 +2973,7 @@ internal sealed class BotMcpTools
     public Task<BotToolResult> TaskInventoryTake(
         [Description("Object local ID in current simulator (0 allowed when objectId is provided).") ] uint objectLocalId,
         [Description("Task-inventory item UUID on the object.")] string taskItemId,
-        [Description("Optional destination folder UUID or slash-separated path. If omitted, uses default folder for item asset type.")] string? destinationFolderIdOrPath = null,
+        [Description("Optional destination folder UUID or slash path. If omitted, uses default folder for item asset type.")] string? destinationFolderIdOrPath = null,
         [Description("Optional object UUID; when local ID is omitted or stale, this is used to resolve the current local ID from simulator cache.")] string? objectId = null,
         CancellationToken cancellationToken = default)
     {
@@ -3009,7 +3009,7 @@ internal sealed class BotMcpTools
         [Description("Inventory type (e.g. texture, notecard, lsl, animation, sound) or 'auto' to infer from extension.") ] string inventoryType,
         [Description("New inventory item name.")] string name,
         [Description("New inventory item description (empty allowed).") ] string description,
-        [Description("Optional destination folder UUID or slash-separated path.")] string? folderIdOrPath = null,
+        [Description("Optional destination folder UUID or slash path to search under (default: whole inventory).")] string? folderIdOrPath = null,
         CancellationToken cancellationToken = default)
     {
         return _bot.AssetUploadInventoryAsync(source, assetType, inventoryType, name, description, folderIdOrPath, cancellationToken);
@@ -3493,7 +3493,7 @@ internal sealed class BotMcpTools
         [Description("Target object local ID.")] uint objectLocalId,
         [Description("Agent inventory script item UUID.")] string inventoryScriptItemId,
         [Description("True to run script after copy.")] bool enableScript,
-        [Description("True to remove same-name script entries from task inventory before copy.")] bool forceOverwrite,
+        [Description("True to remove same-name, same-type entries from task inventory before copy.")] bool forceOverwrite,
         CancellationToken cancellationToken)
     {
         return _bot.ScriptCopyInventoryToTaskAsync(objectLocalId, inventoryScriptItemId, enableScript, forceOverwrite, cancellationToken);
