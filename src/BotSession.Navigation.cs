@@ -372,12 +372,12 @@ internal sealed partial class BotSession {
                 return BotToolResult.Fail("No current simulator available.");
             }
 
-            var preTeleportSimHandle = currentSim.Handle;
-            var preTeleportPosition = client.Self.SimPosition;
+            var positionTracker = new TeleportPositionTracker(client);
 
             bool ok;
             string destinationLabel;
             Vector3 target;
+            ulong expectedDestinationSimHandle;
             string? capturedAlert = null;
             void AlertHandler(object? _, AlertMessageEventArgs e)
             {
@@ -393,10 +393,12 @@ internal sealed partial class BotSession {
                 // (varregions exceed the legacy 256m bounds).
                 target = ClampLocalPosition(new Vector3(x, y, z), currentSim.SizeX, currentSim.SizeY);
                 destinationLabel = currentSim.Name;
+                expectedDestinationSimHandle = currentSim.Handle;
                 
                 Console.WriteLine($"[teleport] Teleporting to {destinationLabel} at {FormatVector(target)} because regionName '{regionName}' was empty or matched current region {currentSim.Name}.");
 
                 client.Self.AlertMessage += AlertHandler;
+                positionTracker.Arm();
                 try
                 {
                     ok = await client.Self.TeleportAsync(currentSim.Handle, target, token).ConfigureAwait(false);
@@ -444,10 +446,11 @@ internal sealed partial class BotSession {
                 // maximum varregion extent and let simulator-side routing resolve final landing.
                 target = ClampLocalPosition(new Vector3(x, y, z), MaxRegionExtent, MaxRegionExtent);
                 destinationLabel = $"{region.RegionName} ({region.RegionHandle})";
+                expectedDestinationSimHandle = region.RegionHandle;
                 
                 Console.WriteLine($"[teleport] Teleporting to {destinationLabel} at {FormatVector(target)}.");
-
                 client.Self.AlertMessage += AlertHandler;
+                positionTracker.Arm();
                 try
                 {
                     ok = await client.Self.TeleportAsync(region.RegionHandle, target, token).ConfigureAwait(false);
@@ -479,21 +482,28 @@ internal sealed partial class BotSession {
                 return BotToolResult.Fail(message);
             }
             
-            var at = await ReadSettledTeleportPositionAsync(client, preTeleportSimHandle, preTeleportPosition, token).ConfigureAwait(false);
+            var at = await positionTracker.WaitForSettledPositionAsync(expectedDestinationSimHandle, token).ConfigureAwait(false);
             SchedulePostTeleportSimulatorCleanup(client, "post-teleport-to");
-            Console.WriteLine($"[teleport] Teleport succeeded to {destinationLabel} at {FormatVector(at)}.");
+            if (at is not { } verifiedPosition)
+            {
+                var message = BuildTeleportPositionSettleFailureMessage(destinationLabel);
+                Console.WriteLine($"[teleport] {message}");
+                EmitRuntimeEvent("teleport", "teleport.failed", "opensim", message);
+                return BotToolResult.Fail(message);
+            }
 
+            Console.WriteLine($"[teleport] Teleport succeeded to {destinationLabel} at {FormatVector(verifiedPosition)}.");
             EmitRuntimeEvent(
                 "teleport",
                 "teleport.succeeded",
                 "opensim",
-                $"Teleported to {destinationLabel} at {FormatVector(at)}.",
+                $"Teleported to {destinationLabel} at {FormatVector(verifiedPosition)}.",
                 new Dictionary<string, string?>
                 {
                     ["targetRegion"] = destinationLabel,
-                    ["position"] = FormatVector(at)
+                    ["position"] = FormatVector(verifiedPosition)
                 });
-            return BotToolResult.OkResult($"Teleported to {destinationLabel} at {FormatVector(at)}.");
+            return BotToolResult.OkResult($"Teleported to {destinationLabel} at {FormatVector(verifiedPosition)}.");
         }, cancellationToken).ConfigureAwait(false);
     }
 
@@ -515,9 +525,11 @@ internal sealed partial class BotSession {
             await EnsureEventQueueReadyForTeleportAsync(client, token).ConfigureAwait(false);
             PruneStaleNonNeighborSimulators(client, "pre-teleport-handle");
 
-            var preTeleportSimHandle = client.Network.CurrentSim?.Handle ?? 0UL;
-            var preTeleportPosition = client.Self.SimPosition;
+            var positionTracker = new TeleportPositionTracker(client);
+
             Console.WriteLine($"[teleport] Teleporting to region handle {handle} at {FormatVector(target)}.");
+
+            positionTracker.Arm();
             var ok = await client.Self.TeleportAsync(handle, target, token).ConfigureAwait(false);
             if (!ok)
             {
@@ -536,21 +548,28 @@ internal sealed partial class BotSession {
                 return BotToolResult.Fail(message);
             }
             
-            var settled = await ReadSettledTeleportPositionAsync(client, preTeleportSimHandle, preTeleportPosition, token).ConfigureAwait(false);
+            var settled = await positionTracker.WaitForSettledPositionAsync(handle, token).ConfigureAwait(false);
             SchedulePostTeleportSimulatorCleanup(client, "post-teleport-handle");
-            Console.WriteLine($"[teleport] Teleport succeeded to region handle {handle} at {FormatVector(settled)}.");
+            if (settled is not { } verifiedPosition)
+            {
+                var message = BuildTeleportPositionSettleFailureMessage($"region handle {handle}");
+                Console.WriteLine($"[teleport] {message}");
+                EmitRuntimeEvent("teleport", "teleport.failed", "opensim", message);
+                return BotToolResult.Fail(message);
+            }
 
+            Console.WriteLine($"[teleport] Teleport succeeded to region handle {handle} at {FormatVector(verifiedPosition)}.");
             EmitRuntimeEvent(
                 "teleport",
                 "teleport.succeeded",
                 "opensim",
-                $"Teleported to region handle {handle} at {FormatVector(settled)}.",
+                $"Teleported to region handle {handle} at {FormatVector(verifiedPosition)}.",
                 new Dictionary<string, string?>
                 {
                     ["targetRegionHandle"] = handle.ToString(),
-                    ["position"] = FormatVector(settled)
+                    ["position"] = FormatVector(verifiedPosition)
                 });
-            return BotToolResult.OkResult($"Teleported to region handle {handle} at {FormatVector(settled)}.");
+            return BotToolResult.OkResult($"Teleported to region handle {handle} at {FormatVector(verifiedPosition)}.");
         }, cancellationToken).ConfigureAwait(false);
     }
 
@@ -597,10 +616,11 @@ internal sealed partial class BotSession {
             var destinationLabel = resolved.DisplayName;
             Console.WriteLine($"[teleport] Teleporting to landmark {destinationLabel} (asset {resolved.AssetId}).");
 
-            var preTeleportSimHandle = client.Network.CurrentSim?.Handle ?? 0UL;
-            var preTeleportPosition = client.Self.SimPosition;
+            var positionTracker = new TeleportPositionTracker(client);
 
+            positionTracker.Arm();
             var ok = await client.Self.TeleportAsync(resolved.AssetId, token).ConfigureAwait(false);
+
             if (!ok)
             {
                 var message = BuildTeleportFailureMessage(client.Self.TeleportMessage, $"landmark {destinationLabel}");
@@ -618,21 +638,29 @@ internal sealed partial class BotSession {
                 return BotToolResult.Fail(message);
             }
 
-            var at = await ReadSettledTeleportPositionAsync(client, preTeleportSimHandle, preTeleportPosition, token).ConfigureAwait(false);
+            var at = await positionTracker.WaitForSettledPositionAsync(null, token).ConfigureAwait(false);
             SchedulePostTeleportSimulatorCleanup(client, "post-teleport-landmark");
-            Console.WriteLine($"[teleport] Teleport succeeded to landmark {destinationLabel} at {FormatVector(at)}.");
+            if (at is not { } verifiedPosition)
+            {
+                var message = BuildTeleportPositionSettleFailureMessage(destinationLabel);
+                Console.WriteLine($"[teleport] {message}");
+                EmitRuntimeEvent("teleport", "teleport.failed", "opensim", message);
+                return BotToolResult.Fail(message);
+            }
+
+            Console.WriteLine($"[teleport] Teleport succeeded to landmark {destinationLabel} at {FormatVector(verifiedPosition)}.");
             EmitRuntimeEvent(
                 "teleport",
                 "teleport.succeeded",
                 "opensim",
-                $"Teleported to landmark {destinationLabel} at {FormatVector(at)}.",
+                $"Teleported to landmark {destinationLabel} at {FormatVector(verifiedPosition)}.",
                 new Dictionary<string, string?>
                 {
                     ["targetLandmark"] = destinationLabel,
                     ["targetLandmarkAssetId"] = resolved.AssetId.ToString(),
-                    ["position"] = FormatVector(at)
+                    ["position"] = FormatVector(verifiedPosition)
                 });
-            return BotToolResult.OkResult($"Teleported to landmark {destinationLabel} at {FormatVector(at)}.");
+            return BotToolResult.OkResult($"Teleported to landmark {destinationLabel} at {FormatVector(verifiedPosition)}.");
         }, cancellationToken).ConfigureAwait(false);
     }
 
@@ -2533,7 +2561,7 @@ internal sealed partial class BotSession {
     private const float DefaultLandingPointX = 128f;
     private const float DefaultLandingPointY = 128f;
     private const float DefaultLandingPointZ = 0f;
-    private static readonly TimeSpan TeleportPositionSettleTimeout = TimeSpan.FromSeconds(2);
+    private static readonly TimeSpan TeleportPositionSettleTimeout = TimeSpan.FromSeconds(5);
     private static readonly TimeSpan TeleportPositionPollInterval = TimeSpan.FromMilliseconds(100);
 
     private static string BuildTeleportFailureMessage(string? rawMessage, string destinationLabel)
@@ -2547,29 +2575,47 @@ internal sealed partial class BotSession {
         return message;
     }
 
-    private static async Task<Vector3> ReadSettledTeleportPositionAsync(
-        GridClient client,
-        ulong preTeleportSimHandle,
-        Vector3 preTeleportPosition,
-        CancellationToken cancellationToken)
-    {
-        var startedAt = DateTime.UtcNow;
-        var latest = client.Self.SimPosition;
-        while (!cancellationToken.IsCancellationRequested
-            && DateTime.UtcNow - startedAt < TeleportPositionSettleTimeout)
-        {
-            var simHandle = client.Network.CurrentSim?.Handle ?? 0UL;
-            latest = client.Self.SimPosition;
-            var movedEnough = Vector3.Distance(latest, preTeleportPosition) >= 0.25f;
-            if (simHandle != preTeleportSimHandle || movedEnough)
-            {
-                return latest;
-            }
+    private static string BuildTeleportPositionSettleFailureMessage(string destinationLabel)
+        => $"Teleport to {destinationLabel} completed, but no authoritative destination position was received within {TeleportPositionSettleTimeout.TotalSeconds:F0} seconds.";
 
-            await Task.Delay(TeleportPositionPollInterval, cancellationToken).ConfigureAwait(false);
+    private sealed class TeleportPositionTracker
+    {
+        private readonly GridClient client;
+        private DateTime positionUpdateBaseline;
+
+        public TeleportPositionTracker(GridClient client)
+        {
+            this.client = client;
+            positionUpdateBaseline = client.Self.LastPositionUpdate;
         }
 
-        return latest;
+        public void Arm()
+        {
+            positionUpdateBaseline = client.Self.LastPositionUpdate;
+        }
+
+        public async Task<Vector3?> WaitForSettledPositionAsync(
+            ulong? expectedDestinationSimHandle,
+            CancellationToken cancellationToken)
+        {
+            var startedAt = DateTime.UtcNow;
+            while (!cancellationToken.IsCancellationRequested
+                && DateTime.UtcNow - startedAt < TeleportPositionSettleTimeout)
+            {
+                var currentSimHandle = client.Network.CurrentSim?.Handle ?? 0UL;
+                var destinationMatches = !expectedDestinationSimHandle.HasValue
+                    || expectedDestinationSimHandle.Value == currentSimHandle;
+                var hasFreshPosition = client.Self.LastPositionUpdate > positionUpdateBaseline;
+                if (currentSimHandle != 0UL && destinationMatches && hasFreshPosition)
+                {
+                    return client.Self.SimPosition;
+                }
+
+                await Task.Delay(TeleportPositionPollInterval, cancellationToken).ConfigureAwait(false);
+            }
+
+            return null;
+        }
     }
 
     private Vector3 ClampLocalPosition(Vector3 pos)

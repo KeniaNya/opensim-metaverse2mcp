@@ -587,8 +587,8 @@ internal sealed partial class BotSession
             PruneStaleNonNeighborSimulators(client, "pre-teleport-home");
 
             var preSim = DescribeSimulator(currentSim);
-            var preTeleportSimHandle = currentSim.Handle;
             var preTeleportPosition = client.Self.SimPosition;
+            var positionTracker = new TeleportPositionTracker(client);
 
             string? capturedAlert = null;
             var earlyFailureTcs = new TaskCompletionSource<string>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -630,6 +630,7 @@ internal sealed partial class BotSession
             try
             {
                 using var cancelGoHomeCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+                positionTracker.Arm();
                 var goHomeTask = client.Self.GoHomeAsync(cancelGoHomeCts.Token);
                 var winner = await Task.WhenAny(goHomeTask, earlyFailureTcs.Task).ConfigureAwait(false);
                 if (winner == earlyFailureTcs.Task)
@@ -675,22 +676,29 @@ internal sealed partial class BotSession
                 return BotToolResult.Fail(failMessage);
             }
 
-            var settled = await ReadSettledTeleportPositionAsync(client, preTeleportSimHandle, preTeleportPosition, token).ConfigureAwait(false);
+            var settled = await positionTracker.WaitForSettledPositionAsync(null, token).ConfigureAwait(false);
             var postSimName = client.Network.CurrentSim?.Name ?? "unknown";
             SchedulePostTeleportSimulatorCleanup(client, "post-teleport-home");
+            if (settled is not { } verifiedPosition)
+            {
+                var message = BuildTeleportPositionSettleFailureMessage("home location");
+                Console.WriteLine($"[teleport] {message}");
+                EmitRuntimeEvent("teleport", "teleport.failed", "opensim", message);
+                return BotToolResult.Fail(message);
+            }
 
-            Console.WriteLine($"[teleport] TeleportHome succeeded: now in {DescribeSimulator(client.Network.CurrentSim)} at {FormatVector(settled)}.");
+            Console.WriteLine($"[teleport] TeleportHome succeeded: now in {DescribeSimulator(client.Network.CurrentSim)} at {FormatVector(verifiedPosition)}.");
             EmitRuntimeEvent(
                 "teleport",
                 "teleport.succeeded",
                 "opensim",
-                $"Teleported home to {postSimName} at {FormatVector(settled)}.",
+                $"Teleported home to {postSimName} at {FormatVector(verifiedPosition)}.",
                 new Dictionary<string, string?>
                 {
                     ["targetRegion"] = postSimName,
-                    ["position"] = FormatVector(settled)
+                    ["position"] = FormatVector(verifiedPosition)
                 });
-            return BotToolResult.OkResult($"Teleported home to {postSimName} at {FormatVector(settled)}.");
+            return BotToolResult.OkResult($"Teleported home to {postSimName} at {FormatVector(verifiedPosition)}.");
         }, cancellationToken).ConfigureAwait(false);
     }
 
@@ -713,8 +721,7 @@ internal sealed partial class BotSession
             overrideY ?? parsed.Position.Y,
             overrideZ ?? parsed.Position.Z);
 
-        var preTeleportSimHandle = currentSim.Handle;
-        var preTeleportPosition = client.Self.SimPosition;
+        var positionTracker = new TeleportPositionTracker(client);
 
         // Local same-region shortcut when not a Hypergrid hop
         if (!parsed.IsHypergrid
@@ -723,6 +730,7 @@ internal sealed partial class BotSession
         {
             var localTarget = ClampLocalPosition(rawPos, currentSim.SizeX, currentSim.SizeY);
             Console.WriteLine($"[teleport] Teleporting within current region {DescribeSimulator(currentSim)} to {FormatVector(localTarget)}.");
+            positionTracker.Arm();
             var localOk = await client.Self.TeleportAsync(currentSim.Handle, localTarget, cancellationToken).ConfigureAwait(false);
             if (!localOk)
             {
@@ -741,19 +749,27 @@ internal sealed partial class BotSession
                 return BotToolResult.Fail(failMsg);
             }
 
-            var settledLocal = await ReadSettledTeleportPositionAsync(client, preTeleportSimHandle, preTeleportPosition, cancellationToken).ConfigureAwait(false);
-            Console.WriteLine($"[teleport] Local teleport succeeded in {currentSim.Name} at {FormatVector(settledLocal)}.");
+            var settledLocal = await positionTracker.WaitForSettledPositionAsync(currentSim.Handle, cancellationToken).ConfigureAwait(false);
+            if (settledLocal is not { } verifiedLocalPosition)
+            {
+                var message = BuildTeleportPositionSettleFailureMessage(currentSim.Name);
+                Console.WriteLine($"[teleport] {message}");
+                EmitRuntimeEvent("teleport", "teleport.failed", "opensim", message);
+                return BotToolResult.Fail(message);
+            }
+
+            Console.WriteLine($"[teleport] Local teleport succeeded in {currentSim.Name} at {FormatVector(verifiedLocalPosition)}.");
             EmitRuntimeEvent(
                 "teleport",
                 "teleport.succeeded",
                 "opensim",
-                $"Teleported to {currentSim.Name} at {FormatVector(settledLocal)}.",
+                $"Teleported to {currentSim.Name} at {FormatVector(verifiedLocalPosition)}.",
                 new Dictionary<string, string?>
                 {
                     ["targetRegion"] = currentSim.Name,
-                    ["position"] = FormatVector(settledLocal)
+                    ["position"] = FormatVector(verifiedLocalPosition)
                 });
-            return BotToolResult.OkResult($"Teleported to {currentSim.Name} at {FormatVector(settledLocal)}.");
+            return BotToolResult.OkResult($"Teleported to {currentSim.Name} at {FormatVector(verifiedLocalPosition)}.");
         }
 
         await EnsureEventQueueReadyForTeleportAsync(client, cancellationToken).ConfigureAwait(false);
@@ -826,6 +842,7 @@ internal sealed partial class BotSession
         try
         {
             using var cancelTpCts = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+            positionTracker.Arm();
             var tpTask = client.Self.TeleportAsync(resolvedRegion.RegionHandle, target, cancelTpCts.Token);
             var winner = await Task.WhenAny(tpTask, earlyFailureTcs.Task).ConfigureAwait(false);
             if (winner == earlyFailureTcs.Task)
@@ -872,28 +889,36 @@ internal sealed partial class BotSession
             return BotToolResult.Fail(message);
         }
 
-        var settled = await ReadSettledTeleportPositionAsync(client, preTeleportSimHandle, preTeleportPosition, cancellationToken).ConfigureAwait(false);
+        var settled = await positionTracker.WaitForSettledPositionAsync(resolvedRegion.RegionHandle, cancellationToken).ConfigureAwait(false);
         var postSim = client.Network.CurrentSim;
         var arrivedRegionLabel = postSim != null && !string.IsNullOrWhiteSpace(postSim.Name)
             ? $"{postSim.Name} ({postSim.Handle})"
             : resolvedLabel;
 
         SchedulePostTeleportSimulatorCleanup(client, "post-url-teleport");
-        Console.WriteLine($"[teleport] Teleport succeeded to {arrivedRegionLabel} at {FormatVector(settled)} (requested '{destinationDisplay}').");
+        if (settled is not { } verifiedRemotePosition)
+        {
+            var message = BuildTeleportPositionSettleFailureMessage(arrivedRegionLabel);
+            Console.WriteLine($"[teleport] {message}");
+            EmitRuntimeEvent("teleport", "teleport.failed", "opensim", message);
+            return BotToolResult.Fail(message);
+        }
+
+        Console.WriteLine($"[teleport] Teleport succeeded to {arrivedRegionLabel} at {FormatVector(verifiedRemotePosition)} (requested '{destinationDisplay}').");
 
         EmitRuntimeEvent(
             "teleport",
             "teleport.succeeded",
             "opensim",
-            $"Teleported to {arrivedRegionLabel} at {FormatVector(settled)}.",
+            $"Teleported to {arrivedRegionLabel} at {FormatVector(verifiedRemotePosition)}.",
             new Dictionary<string, string?>
             {
                 ["targetRegion"] = arrivedRegionLabel,
                 ["targetUrl"] = parsed.OriginalInput,
-                ["position"] = FormatVector(settled)
+                ["position"] = FormatVector(verifiedRemotePosition)
             });
 
-        return BotToolResult.OkResult($"Teleported to {arrivedRegionLabel} at {FormatVector(settled)}.");
+        return BotToolResult.OkResult($"Teleported to {arrivedRegionLabel} at {FormatVector(verifiedRemotePosition)}.");
     }
 
     private static string BuildDestinationDisplayLabel(ParsedTeleportDestination parsed)
@@ -1453,7 +1478,6 @@ internal sealed partial class BotSession
 
         var preSimDescription = DescribeSimulator(currentSim);
         var preTeleportSimHandle = currentSim.Handle;
-        var preTeleportPosition = client.Self.SimPosition;
         var gatekeeperUrl = ExtractLureGatekeeperUrl(matchedOffer?.Message);
         var reachabilityHint = BuildGatekeeperReachabilityHint(gatekeeperUrl);
 
@@ -1482,6 +1506,7 @@ internal sealed partial class BotSession
 
         await EnsureEventQueueReadyForTeleportAsync(client, cancellationToken).ConfigureAwait(false);
         PruneStaleNonNeighborSimulators(client, "pre-lure-accept");
+        var positionTracker = new TeleportPositionTracker(client);
 
         var teleportStarted = 0;
         string? progressDetail = null;
@@ -1553,6 +1578,7 @@ internal sealed partial class BotSession
         client.Network.RegisterEventCallback("TeleportFailed", OnRawFailedCaps);
         try
         {
+            positionTracker.Arm();
             client.Self.TeleportLureRespond(requesterAgentUuid, sessionUuid, true);
 
             // Phase 1: Wait up to LureTeleportInitiationTimeout for TeleportStart/Progress/Finish/Failed/Alert.
@@ -1692,27 +1718,35 @@ internal sealed partial class BotSession
         // Remove consumed pending offer now that teleport succeeded
         RemoveConsumedPendingOffer(requesterAgentUuid, sessionUuid);
 
-        var settled = await ReadSettledTeleportPositionAsync(client, preTeleportSimHandle, preTeleportPosition, cancellationToken).ConfigureAwait(false);
+        var settled = await positionTracker.WaitForSettledPositionAsync(null, cancellationToken).ConfigureAwait(false);
         var arrivedSim = client.Network.CurrentSim;
         var arrivedSimLabel = arrivedSim != null ? $"{arrivedSim.Name} ({arrivedSim.Handle})" : "unknown";
 
         SchedulePostTeleportSimulatorCleanup(client, "post-lure-teleport");
-        Console.WriteLine($"[teleport] Teleport offer accepted and completed: now in {arrivedSimLabel} at {FormatVector(settled)}.");
+        if (settled is not { } verifiedPosition)
+        {
+            var message = BuildTeleportPositionSettleFailureMessage(arrivedSimLabel);
+            Console.WriteLine($"[teleport] {message}");
+            EmitRuntimeEvent("teleport", "teleport.failed", "opensim", message);
+            return BotToolResult.Fail(message);
+        }
+
+        Console.WriteLine($"[teleport] Teleport offer accepted and completed: now in {arrivedSimLabel} at {FormatVector(verifiedPosition)}.");
 
         EmitRuntimeEvent(
             "teleport",
             "teleport.succeeded",
             "opensim",
-            $"Teleported via lure to {arrivedSimLabel} at {FormatVector(settled)}.",
+            $"Teleported via lure to {arrivedSimLabel} at {FormatVector(verifiedPosition)}.",
             new Dictionary<string, string?>
             {
                 ["requesterAgentId"] = requesterAgentUuid.ToString(),
                 ["sessionId"] = sessionUuid.ToString(),
                 ["targetRegion"] = arrivedSimLabel,
-                ["position"] = FormatVector(settled)
+                ["position"] = FormatVector(verifiedPosition)
             });
 
-        return BotToolResult.OkResult($"Teleport offer accepted for requester {requesterAgentUuid}; arrived in {arrivedSimLabel} at {FormatVector(settled)}.");
+        return BotToolResult.OkResult($"Teleport offer accepted for requester {requesterAgentUuid}; arrived in {arrivedSimLabel} at {FormatVector(verifiedPosition)}.");
     }
 
     private static async Task WaitUntilTeleportStartedOrSimChangedAsync(
