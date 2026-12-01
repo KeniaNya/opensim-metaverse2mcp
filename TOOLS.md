@@ -356,6 +356,7 @@ RLV notes:
 Inventory and asset notes:
 - `asset_upload_inventory` accepts either a local file path or an `http/https` URL as `source`.
 - `asset_upload_inventory` accepts `assetType`/`inventoryType` as explicit values or `auto` (inferred from source/name extension such as `.lsl`, `.txt`, `.jp2`, `.ogg`, `.bvh`).
+- `asset_upload_inventory` with a texture type converts image files (PNG, JPEG, TGA...) to JPEG 2000 before uploading, resized to powers of two of at most 1024 with the alpha channel kept; a source that already is JPEG 2000 (`.jp2`, `.j2c`, or a codestream) is uploaded as it is. The new item gets full next-owner permissions. On Second Life a texture upload costs L$.
 - `prim_inspect` reports a prim's floating text as `hoverText` and its colour as `hoverTextColor` (`r`, `g`, `b`, `a`, each 0..1; only when there is text).
 - `asset_download` and `texture_download` use `outputMode`: `both` (default), `base64`, or `tempfile`.
 - `mesh_inspect_gltf` preflights `.glb`/`.gltf` content and reports what can upload, what will be skipped, and texture ingest/transcode diagnostics.
