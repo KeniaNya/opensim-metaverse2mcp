@@ -74,4 +74,7 @@ if [ "${MCP_DIAGNOSTICS:-false}" = "true" ]; then
   set -- "$@" --mcp-diagnostics
 fi
 
+# See https://github.com/opensim-stack/opensim-metaverse2mcp/issues/8
+export DOTNET_GCConserveMemory=7
+
 exec dotnet /app/opensim-metaverse2mcp.dll "$@"

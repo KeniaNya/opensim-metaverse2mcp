@@ -21,12 +21,12 @@ internal sealed class BotMcpTools
         return _bot.SignalsNearbyAsync(agentUuid, radius, cancellationToken);
     }
 
-    [McpServerTool(Name = "signals_description"), Description("Fetch protocol/schema description for a discovered signal-capable object by sender UUID.")]
+    [McpServerTool(Name = "signals_description"), Description("Fetch protocol/schema description for a discovered signal-capable object by object UUID.")]
     public Task<DataToolResult> SignalsDescription(
-        [Description("Object sender UUID as returned by signals_nearby.")] string objectSenderId,
+        [Description("Object UUID as returned in ObjectId by signals_nearby.")] string objectId,
         CancellationToken cancellationToken = default)
     {
-        return _bot.SignalsDescriptionAsync(objectSenderId, cancellationToken);
+        return _bot.SignalsDescriptionAsync(objectId, cancellationToken);
     }
 
     private readonly BotSession _bot;
@@ -506,10 +506,13 @@ internal sealed class BotMcpTools
         return _bot.AnimationsListAsync(cancellationToken);
     }
 
-    [McpServerTool, Description("List currently active/signaled animations for the bot.")]
-    public Task<AnimationListResult> ActiveAnimations(CancellationToken cancellationToken)
+    [McpServerTool, Description("List the animations currently playing on the bot, or on another avatar. Built-in animations are named; custom ones (poses from furniture, AOs, HUDs) carry no name on the wire and are listed by asset UUID together with the object that started them.")]
+    public Task<AnimationListResult> ActiveAnimations(
+        [Description("Optional avatar UUID. Omit for the bot itself.")] string? agentId = null,
+        [Description("Look inside the objects that started custom animations to find their names (works for objects the bot owns or can modify; cached for 5 minutes).")] bool resolveNames = true,
+        CancellationToken cancellationToken = default)
     {
-        return _bot.ActiveAnimationsAsync(cancellationToken);
+        return _bot.ActiveAnimationsAsync(agentId, resolveNames, cancellationToken);
     }
 
     [McpServerTool, Description("Send a local chat message.")]
@@ -1788,7 +1791,7 @@ internal sealed class BotMcpTools
         [Description("Position X.")] float x,
         [Description("Position Y.")] float y,
         [Description("Position Z.")] float z,
-        [Description("True to move only this child prim; false to move linked set.")] bool childOnly,
+        [Description("True to move only this prim; false to move the linked set. For a child prim the coordinates are an offset from its root, and only that child moves.")] bool childOnly,
         CancellationToken cancellationToken)
     {
         return _bot.SetPrimPositionAsync(localId, x, y, z, childOnly, cancellationToken);
@@ -1822,17 +1825,17 @@ internal sealed class BotMcpTools
     [McpServerTool, Description("Set prim texture by local ID, optionally for an individual face.")]
     public Task<BotToolResult> PrimSetTexture(
         [Description("Prim local ID.")] uint localId,
-        [Description("Texture UUID.")] string textureId,
-        [Description("Face index (0..44), or -1 for default texture.")] int faceIndex,
+        [Description("Texture asset UUID (the assetId of a texture inventory item, not its item id).")] string textureId,
+        [Description("Face index (0..44), or -1 for every face of the prim.")] int faceIndex,
         CancellationToken cancellationToken)
     {
         return _bot.SetPrimTextureAsync(localId, textureId, faceIndex, cancellationToken);
     }
 
-    [McpServerTool, Description("Set detailed texture/material parameters on a prim face or default face.")]
+    [McpServerTool, Description("Set detailed texture/material parameters (colour, alpha, repeats, offsets, rotation, glow, fullbright, shiny, bump) on one face of a prim, or on every face with faceIndex -1.")]
     public Task<BotToolResult> PrimSetFaceParams(
         [Description("Prim local ID.")] uint localId,
-        [Description("Face index (0..44), or -1 for default face.")] int faceIndex,
+        [Description("Face index (0..44), or -1 for every face.")] int faceIndex,
         [Description("Optional red tint (0..1).") ] float? red = null,
         [Description("Optional green tint (0..1).") ] float? green = null,
         [Description("Optional blue tint (0..1).") ] float? blue = null,
@@ -1938,9 +1941,9 @@ internal sealed class BotMcpTools
         return _bot.SetPrimDescriptionAsync(localId, description, cancellationToken);
     }
 
-    [McpServerTool, Description("Link multiple prims into a linkset using comma-separated local IDs.")]
+    [McpServerTool, Description("Link prims or whole objects into one linkset using comma-separated local IDs. To add a prim to an existing object, pass that object's root first and the new prim after it.")]
     public Task<BotToolResult> PrimLink(
-        [Description("Comma-separated local IDs; last ID becomes root.")] string localIdsCsv,
+        [Description("Comma-separated root local IDs; the first ID becomes the root of the result.")] string localIdsCsv,
         CancellationToken cancellationToken)
     {
         return _bot.LinkPrimsAsync(localIdsCsv, cancellationToken);
@@ -1962,7 +1965,7 @@ internal sealed class BotMcpTools
         return _bot.InspectLinksetAsync(localId, cancellationToken);
     }
 
-    [McpServerTool, Description("Set a new root prim for a linkset by relinking members with the requested root last.")]
+    [McpServerTool, Description("Set a new root prim for a linkset by unlinking every prim and relinking with the requested root first. Unlinking renumbers links and can upset scripts that address prims by link number.")]
     public Task<BotToolResult> PrimSetLinksetRoot(
         [Description("Any local ID in the target linkset (root or child).") ] uint localId,
         [Description("Local ID of the prim that should become root.")] uint newRootLocalId,
@@ -2035,7 +2038,7 @@ internal sealed class BotMcpTools
         [Description("Target group UUID.")] string groupId,
         [Description("True to share with group permissions (group mask all); false to clear group share unless deeding.")] bool shareWithGroup,
         [Description("True to request deed to group (requires group-share permissions and sufficient rights).") ] bool deedToGroup,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken = default)
     {
         return _bot.SetPrimGroupOwnershipAsync(localIdsCsv, groupId, shareWithGroup, deedToGroup, cancellationToken);
     }
@@ -2272,13 +2275,47 @@ internal sealed class BotMcpTools
         return _bot.FindPrimsByNameAsync(name, maxResults, caseSensitive, cancellationToken);
     }
 
-    [McpServerTool, Description("List nearby prims around the bot in the current simulator cache.")]
+    [McpServerTool, Description("List nearby prims around the bot, nearest first. Each entry carries name, description, hoverText (floating text) and isAttachment; names are fetched from the simulator when the cache lacks them.")]
     public Task<PrimQueryResult> PrimListNearby(
         [Description("Radius in meters.")] float radiusMeters,
         [Description("Maximum number of results (1..500).") ] int maxResults,
-        CancellationToken cancellationToken)
+        [Description("Include worn attachments (the bot's and other avatars'); their distance is reported as 0.")] bool includeAttachments = false,
+        [Description("Only root prims (skip child prims of linksets).")] bool rootsOnly = false,
+        [Description("Optional case-insensitive filter on name, description or hover text.")] string? nameContains = null,
+        [Description("Ask the simulator for names and descriptions the cache does not have yet (waits up to about 2.5 s the first time). False = answer from the cache only.")] bool loadNames = true,
+        CancellationToken cancellationToken = default)
     {
-        return _bot.ListNearbyPrimsAsync(radiusMeters, maxResults, cancellationToken);
+        return _bot.ListNearbyPrimsAsync(radiusMeters, maxResults, includeAttachments, rootsOnly, nameContains, loadNames, cancellationToken);
+    }
+
+    [McpServerTool, Description("List the child prims of an object (or the attachments of an avatar) by parent local ID, from the simulator cache. Works for HUD roots and linksets.")]
+    public Task<PrimQueryResult> PrimChildren(
+        [Description("Parent local ID: a linkset root, a HUD root, or an avatar local ID (see avatars_nearby selfLocalId).")] uint localId,
+        [Description("Also include grandchildren and deeper.")] bool recursive = false,
+        [Description("Maximum number of results (1..2000).")] int maxResults = 500,
+        CancellationToken cancellationToken = default)
+    {
+        return _bot.ListPrimChildrenAsync(localId, recursive, maxResults, cancellationToken);
+    }
+
+    [McpServerTool, Description("List avatars in the current region near the bot with names, local IDs, positions, distances and sitting state. Includes the bot itself (isSelf) so its avatar local ID is known.")]
+    public Task<DataToolResult> AvatarsNearby(
+        [Description("Radius in meters.")] float radiusMeters = 96,
+        [Description("Maximum number of results (1..500).")] int maxResults = 50,
+        CancellationToken cancellationToken = default)
+    {
+        return _bot.ListNearbyAvatarsAsync(radiusMeters, maxResults, cancellationToken);
+    }
+
+    [McpServerTool, Description("Instant case-insensitive name search over the inventory already cached by the client (no simulator round trips). Folders never listed yet are skipped; the result says how many.")]
+    public Task<DataToolResult> InventorySearch(
+        [Description("Substring to look for in item or folder names.")] string nameContains,
+        [Description("Maximum results (1..2000).")] int maxResults = 50,
+        [Description("Optional asset or inventory type filter, e.g. Object, LSLText, Notecard, Texture, Folder.")] string? type = null,
+        [Description("Optional folder UUID or slash path to search under (default: whole inventory).")] string? folderIdOrPath = null,
+        CancellationToken cancellationToken = default)
+    {
+        return _bot.SearchInventoryCacheAsync(nameContains, maxResults, type, folderIdOrPath, cancellationToken);
     }
 
     [McpServerTool, Description("Discover objects by parcel and ownership/status filters (owner, scripted, physical).")]
@@ -2936,11 +2973,33 @@ internal sealed class BotMcpTools
     public Task<BotToolResult> TaskInventoryTake(
         [Description("Object local ID in current simulator (0 allowed when objectId is provided).") ] uint objectLocalId,
         [Description("Task-inventory item UUID on the object.")] string taskItemId,
-        [Description("Optional destination folder UUID or slash-separated path. If omitted, uses default folder for item asset type.")] string? destinationFolderIdOrPath = null,
+        [Description("Optional destination folder UUID or slash path. If omitted, uses default folder for item asset type.")] string? destinationFolderIdOrPath = null,
         [Description("Optional object UUID; when local ID is omitted or stale, this is used to resolve the current local ID from simulator cache.")] string? objectId = null,
         CancellationToken cancellationToken = default)
     {
         return _bot.TaskInventoryTakeAsync(objectLocalId, taskItemId, destinationFolderIdOrPath, objectId, cancellationToken);
+    }
+
+    [McpServerTool, Description("Copy any agent inventory item (texture, animation, sound, notecard, script, object, landmark, clothing...) into an object's task inventory (its Contents), like dragging it into the Contents tab. Needs modify rights on the object.")]
+    public Task<BotToolResult> TaskInventoryAdd(
+        [Description("Target object local ID.")] uint objectLocalId,
+        [Description("Agent inventory item UUID to add.")] string inventoryItemId,
+        [Description("For script items: true to start the script after the copy.")] bool enableScript = true,
+        [Description("True to remove same-name, same-type entries from the object before the copy.")] bool forceOverwrite = false,
+        [Description("No-copy items are moved out of agent inventory into the object. Refused unless this is true.")] bool allowMoveNoCopy = false,
+        CancellationToken cancellationToken = default)
+    {
+        return _bot.TaskInventoryAddAsync(objectLocalId, inventoryItemId, enableScript, forceOverwrite, allowMoveNoCopy, cancellationToken);
+    }
+
+    [McpServerTool, Description("Delete an item from an object's task inventory (its Contents). The item is destroyed, not returned to agent inventory; use task_inventory_take first to keep it. Provide objectLocalId, objectId, or both.")]
+    public Task<BotToolResult> TaskInventoryRemove(
+        [Description("Object local ID in current simulator (0 allowed when objectId is provided).") ] uint objectLocalId,
+        [Description("Task-inventory item UUID on the object (from task_inventory_list).")] string taskItemId,
+        [Description("Optional object UUID; when local ID is omitted or stale, this is used to resolve the current local ID from simulator cache.")] string? objectId = null,
+        CancellationToken cancellationToken = default)
+    {
+        return _bot.TaskInventoryRemoveAsync(objectLocalId, taskItemId, objectId, cancellationToken);
     }
 
     [McpServerTool, Description("Upload a local file path or HTTP/HTTPS URL as a new inventory item asset.")]
@@ -2950,7 +3009,7 @@ internal sealed class BotMcpTools
         [Description("Inventory type (e.g. texture, notecard, lsl, animation, sound) or 'auto' to infer from extension.") ] string inventoryType,
         [Description("New inventory item name.")] string name,
         [Description("New inventory item description (empty allowed).") ] string description,
-        [Description("Optional destination folder UUID or slash-separated path.")] string? folderIdOrPath = null,
+        [Description("Optional destination folder UUID or slash path to search under (default: whole inventory).")] string? folderIdOrPath = null,
         CancellationToken cancellationToken = default)
     {
         return _bot.AssetUploadInventoryAsync(source, assetType, inventoryType, name, description, folderIdOrPath, cancellationToken);
@@ -3218,14 +3277,15 @@ internal sealed class BotMcpTools
         return _bot.AppearanceSaveCurrentOutfitAsync(folderName, parentFolderId, CancellationToken.None);
     }
 
-    [McpServerTool, Description("Attach an inventory attachment/object item.")]
+    [McpServerTool, Description("Attach an inventory attachment/object item. By default the attachment is recorded in the Current Outfit Folder so it persists across relogin.")]
     public Task<BotToolResult> AppearanceAttachItem(
         [Description("Inventory item UUID.")] string itemId,
-        [Description("Optional attachment point enum name (e.g. Chest, RightHand).") ] string? attachmentPoint = null,
+        [Description("Optional attachment point enum name (e.g. Chest, RightHand, HUDCenter).") ] string? attachmentPoint = null,
         [Description("True to replace existing item on the point.")] bool replace = default,
+        [Description("Record the attachment in the Current Outfit Folder (default true). False = temporary attach that drops on relogin.")] bool persist = true,
         CancellationToken cancellationToken = default)
     {
-        return _bot.AppearanceAttachItemAsync(itemId, attachmentPoint, replace, cancellationToken);
+        return _bot.AppearanceAttachItemAsync(itemId, attachmentPoint, replace, persist, cancellationToken);
     }
 
     [McpServerTool, Description("Wear a wearable item directly via COF, with optional replacement of existing slot/type.")]
@@ -3278,12 +3338,13 @@ internal sealed class BotMcpTools
         return _bot.AppearanceSetAttachmentPointMappingAsync(itemId, attachmentPoint, replace, cancellationToken);
     }
 
-    [McpServerTool, Description("Detach a currently worn attachment item by inventory item UUID.")]
+    [McpServerTool, Description("Detach a currently worn attachment item by inventory item UUID. By default its Current Outfit Folder link is removed too.")]
     public Task<BotToolResult> AppearanceDetachItem(
         [Description("Inventory item UUID.")] string itemId,
+        [Description("Also remove the Current Outfit Folder link (default true).")] bool persist = true,
         CancellationToken cancellationToken = default)
     {
-        return _bot.AppearanceDetachItemAsync(itemId, cancellationToken);
+        return _bot.AppearanceDetachItemAsync(itemId, persist, cancellationToken);
     }
 
     [McpServerTool, Description("Get cached transform snapshot for a worn attachment item.")]
@@ -3432,7 +3493,7 @@ internal sealed class BotMcpTools
         [Description("Target object local ID.")] uint objectLocalId,
         [Description("Agent inventory script item UUID.")] string inventoryScriptItemId,
         [Description("True to run script after copy.")] bool enableScript,
-        [Description("True to remove same-name script entries from task inventory before copy.")] bool forceOverwrite,
+        [Description("True to remove same-name, same-type entries from task inventory before copy.")] bool forceOverwrite,
         CancellationToken cancellationToken)
     {
         return _bot.ScriptCopyInventoryToTaskAsync(objectLocalId, inventoryScriptItemId, enableScript, forceOverwrite, cancellationToken);

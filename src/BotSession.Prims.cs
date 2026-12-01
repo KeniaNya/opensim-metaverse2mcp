@@ -7,6 +7,42 @@ namespace Opensim.Metaverse2Mcp;
 internal sealed partial class BotSession
 {
     private readonly ConcurrentDictionary<UUID, DateTimeOffset> _primPropertiesRefreshedAtByObjectId = new();
+
+    // Texture edits are read-modify-write on the cached texture entry, and that cache only
+    // catches up when the simulator echoes the change back. Build on our own last edit
+    // while it is still fresh, so two quick edits do not overwrite each other.
+    private static readonly TimeSpan RecentTextureEditWindow = TimeSpan.FromSeconds(5);
+    private readonly ConcurrentDictionary<uint, (Primitive.TextureEntry Entry, DateTime AtUtc)> _recentTextureEdits = new();
+
+    private Primitive.TextureEntry GetEditableTextureEntry(Simulator sim, uint localId)
+    {
+        if (_recentTextureEdits.TryGetValue(localId, out var recent)
+            && DateTime.UtcNow - recent.AtUtc < RecentTextureEditWindow)
+        {
+            return new Primitive.TextureEntry(recent.Entry);
+        }
+
+        if (sim.ObjectsPrimitives.TryGetValue(localId, out var prim) && prim.Textures != null)
+        {
+            return new Primitive.TextureEntry(prim.Textures);
+        }
+
+        return new Primitive.TextureEntry(Primitive.TextureEntry.WHITE_TEXTURE);
+    }
+
+    private void RememberTextureEdit(uint localId, Primitive.TextureEntry entry)
+    {
+        var now = DateTime.UtcNow;
+        if (_recentTextureEdits.Count > 256)
+        {
+            foreach (var stale in _recentTextureEdits.Where(pair => now - pair.Value.AtUtc >= RecentTextureEditWindow).ToList())
+            {
+                _recentTextureEdits.TryRemove(stale.Key, out _);
+            }
+        }
+
+        _recentTextureEdits[localId] = (entry, now);
+    }
     
     public async Task<PrimCreateResult> CreatePrimAsync(
         string shape,
@@ -80,9 +116,14 @@ internal sealed partial class BotSession
                 return Task.FromResult(BotToolResult.Fail("No current simulator available."));
             }
 
-            var position = ClampLocalPosition(new Vector3(x, y, z));
-            client.Objects.SetPosition(sim, localId, position, childOnly);
-            return Task.FromResult(BotToolResult.OkResult($"Set prim {localId} position to {FormatVector(position)}."));
+            // A child prim's position is an offset from its root (small, often negative), not a
+            // region coordinate, so the region bounds do not apply to it.
+            var isChild = sim.ObjectsPrimitives.TryGetValue(localId, out var prim) && prim != null && prim.ParentID != 0 && !prim.IsAttachment;
+            var position = isChild ? new Vector3(x, y, z) : ClampLocalPosition(new Vector3(x, y, z));
+            client.Objects.SetPosition(sim, localId, position, childOnly || isChild);
+            return Task.FromResult(BotToolResult.OkResult(isChild
+                ? $"Set child prim {localId} to offset {FormatVector(position)} from its root."
+                : $"Set prim {localId} position to {FormatVector(position)}."));
         }, cancellationToken).ConfigureAwait(false);
     }
 
@@ -137,22 +178,26 @@ internal sealed partial class BotSession
                 return Task.FromResult(BotToolResult.Fail("No current simulator available."));
             }
 
-            Primitive.TextureEntry te;
-            if (sim.ObjectsPrimitives.TryGetValue(localId, out var prim) && prim.Textures != null)
-            {
-                te = new Primitive.TextureEntry(prim.Textures);
-            }
-            else
-            {
-                te = new Primitive.TextureEntry(Primitive.TextureEntry.WHITE_TEXTURE);
-            }
+            var te = GetEditableTextureEntry(sim, localId);
 
             if (faceIndex < 0)
             {
                 te.DefaultTexture ??= new Primitive.TextureEntryFace(null);
                 te.DefaultTexture.TextureID = textureUuid;
+
+                // Faces that already carry their own entry do not follow the default, so
+                // "the whole prim" has to update those as well.
+                foreach (var explicitFace in te.FaceTextures)
+                {
+                    if (explicitFace != null)
+                    {
+                        explicitFace.TextureID = textureUuid;
+                    }
+                }
+
                 client.Objects.SetTextures(sim, localId, te);
-                return Task.FromResult(BotToolResult.OkResult($"Set default texture on prim {localId} to {textureUuid}."));
+                RememberTextureEdit(localId, te);
+                return Task.FromResult(BotToolResult.OkResult($"Set texture on all faces of prim {localId} to {textureUuid}."));
             }
 
             if (faceIndex >= Primitive.TextureEntry.MAX_FACES)
@@ -163,6 +208,7 @@ internal sealed partial class BotSession
             var face = te.CreateFace((uint)faceIndex);
             face.TextureID = textureUuid;
             client.Objects.SetTextures(sim, localId, te);
+            RememberTextureEdit(localId, te);
             return Task.FromResult(BotToolResult.OkResult($"Set texture on prim {localId} face {faceIndex} to {textureUuid}."));
         }, cancellationToken).ConfigureAwait(false);
     }
@@ -193,99 +239,111 @@ internal sealed partial class BotSession
                 return Task.FromResult(BotToolResult.Fail("No current simulator available."));
             }
 
-            Primitive.TextureEntry te;
-            if (sim.ObjectsPrimitives.TryGetValue(localId, out var prim) && prim.Textures != null)
-            {
-                te = new Primitive.TextureEntry(prim.Textures);
-            }
-            else
-            {
-                te = new Primitive.TextureEntry(Primitive.TextureEntry.WHITE_TEXTURE);
-            }
+            var te = GetEditableTextureEntry(sim, localId);
 
-            Primitive.TextureEntryFace face;
-            var faceLabel = faceIndex < 0 ? "default" : $"face {faceIndex}";
+            // -1 means the whole prim: the default entry and every face that has its own entry
+            // (those do not follow the default).
+            var faces = new List<Primitive.TextureEntryFace>();
+            var faceLabel = faceIndex < 0 ? "all faces" : $"face {faceIndex}";
             if (faceIndex < 0)
             {
-                face = te.DefaultTexture ?? new Primitive.TextureEntryFace(null);
-                te.DefaultTexture = face;
+                te.DefaultTexture ??= new Primitive.TextureEntryFace(null);
+                faces.Add(te.DefaultTexture);
+                faces.AddRange(te.FaceTextures.Where(explicitFace => explicitFace != null));
             }
             else
             {
                 if (faceIndex >= Primitive.TextureEntry.MAX_FACES)
                 {
-                    return Task.FromResult(BotToolResult.Fail($"faceIndex must be between 0 and {Primitive.TextureEntry.MAX_FACES - 1}, or -1 for default."));
+                    return Task.FromResult(BotToolResult.Fail($"faceIndex must be between 0 and {Primitive.TextureEntry.MAX_FACES - 1}, or -1 for all faces."));
                 }
 
-                face = te.CreateFace((uint)faceIndex);
+                faces.Add(te.CreateFace((uint)faceIndex));
             }
 
-            if (red.HasValue || green.HasValue || blue.HasValue || alpha.HasValue)
-            {
-                var rgba = face.RGBA;
-                var r = Math.Clamp(red ?? rgba.R, 0f, 1f);
-                var g = Math.Clamp(green ?? rgba.G, 0f, 1f);
-                var b = Math.Clamp(blue ?? rgba.B, 0f, 1f);
-                var a = Math.Clamp(alpha ?? rgba.A, 0f, 1f);
-                face.RGBA = new Color4(r, g, b, a);
-            }
-
-            if (repeatU.HasValue)
-            {
-                face.RepeatU = repeatU.Value;
-            }
-
-            if (repeatV.HasValue)
-            {
-                face.RepeatV = repeatV.Value;
-            }
-
-            if (offsetU.HasValue)
-            {
-                face.OffsetU = Math.Clamp(offsetU.Value, -1f, 1f);
-            }
-
-            if (offsetV.HasValue)
-            {
-                face.OffsetV = Math.Clamp(offsetV.Value, -1f, 1f);
-            }
-
-            if (rotationRadians.HasValue)
-            {
-                face.Rotation = rotationRadians.Value;
-            }
-
-            if (glow.HasValue)
-            {
-                face.Glow = Math.Clamp(glow.Value, 0f, 1f);
-            }
-
-            if (fullbright.HasValue)
-            {
-                face.Fullbright = fullbright.Value;
-            }
-
+            Shininess? shinyValue = null;
             if (!string.IsNullOrWhiteSpace(shiny))
             {
-                if (!Enum.TryParse<Shininess>(shiny, true, out var shinyValue))
+                if (!Enum.TryParse<Shininess>(shiny, true, out var parsedShiny))
                 {
                     return Task.FromResult(BotToolResult.Fail("Invalid shiny value. Use: None, Low, Medium, High."));
                 }
 
-                face.Shiny = shinyValue;
+                shinyValue = parsedShiny;
             }
 
+            Bumpiness? bumpValue = null;
             if (!string.IsNullOrWhiteSpace(bump))
             {
-                if (!Enum.TryParse<Bumpiness>(bump, true, out var bumpValue))
+                if (!Enum.TryParse<Bumpiness>(bump, true, out var parsedBump))
                 {
                     return Task.FromResult(BotToolResult.Fail("Invalid bump value. Use values from Bumpiness enum (e.g. None, Brightness, Darkness, Woodgrain)."));
                 }
 
-                face.Bump = bumpValue;
+                bumpValue = parsedBump;
+            }
+
+            foreach (var face in faces)
+            {
+
+                if (red.HasValue || green.HasValue || blue.HasValue || alpha.HasValue)
+                {
+                    var rgba = face.RGBA;
+                    var r = Math.Clamp(red ?? rgba.R, 0f, 1f);
+                    var g = Math.Clamp(green ?? rgba.G, 0f, 1f);
+                    var b = Math.Clamp(blue ?? rgba.B, 0f, 1f);
+                    var a = Math.Clamp(alpha ?? rgba.A, 0f, 1f);
+                    face.RGBA = new Color4(r, g, b, a);
+                }
+
+                if (repeatU.HasValue)
+                {
+                    face.RepeatU = repeatU.Value;
+                }
+
+                if (repeatV.HasValue)
+                {
+                    face.RepeatV = repeatV.Value;
+                }
+
+                if (offsetU.HasValue)
+                {
+                    face.OffsetU = Math.Clamp(offsetU.Value, -1f, 1f);
+                }
+
+                if (offsetV.HasValue)
+                {
+                    face.OffsetV = Math.Clamp(offsetV.Value, -1f, 1f);
+                }
+
+                if (rotationRadians.HasValue)
+                {
+                    face.Rotation = rotationRadians.Value;
+                }
+
+                if (glow.HasValue)
+                {
+                    face.Glow = Math.Clamp(glow.Value, 0f, 1f);
+                }
+
+                if (fullbright.HasValue)
+                {
+                    face.Fullbright = fullbright.Value;
+                }
+
+                if (shinyValue.HasValue)
+                {
+                    face.Shiny = shinyValue.Value;
+                }
+
+                if (bumpValue.HasValue)
+                {
+                    face.Bump = bumpValue.Value;
+                }
             }
 
             client.Objects.SetTextures(sim, localId, te);
+            RememberTextureEdit(localId, te);
             return Task.FromResult(BotToolResult.OkResult($"Updated {faceLabel} parameters on prim {localId}."));
         }, cancellationToken).ConfigureAwait(false);
     }
@@ -317,15 +375,7 @@ internal sealed partial class BotSession
                 return Task.FromResult(BotToolResult.Fail("No current simulator available."));
             }
 
-            Primitive.TextureEntry te;
-            if (sim.ObjectsPrimitives.TryGetValue(localId, out var prim) && prim.Textures != null)
-            {
-                te = new Primitive.TextureEntry(prim.Textures);
-            }
-            else
-            {
-                te = new Primitive.TextureEntry(Primitive.TextureEntry.WHITE_TEXTURE);
-            }
+            var te = GetEditableTextureEntry(sim, localId);
 
             Primitive.TextureEntryFace face;
             var faceLabel = faceIndex < 0 ? "default" : $"face {faceIndex}";
@@ -370,6 +420,7 @@ internal sealed partial class BotSession
             }
 
             client.Objects.SetTextures(sim, localId, te);
+            RememberTextureEdit(localId, te);
             return Task.FromResult(BotToolResult.OkResult($"Nudged UV parameters on {faceLabel} of prim {localId}."));
         }, cancellationToken).ConfigureAwait(false);
     }
@@ -395,15 +446,7 @@ internal sealed partial class BotSession
                 return Task.FromResult(BotToolResult.Fail("No current simulator available."));
             }
 
-            Primitive.TextureEntry te;
-            if (sim.ObjectsPrimitives.TryGetValue(localId, out var prim) && prim.Textures != null)
-            {
-                te = new Primitive.TextureEntry(prim.Textures);
-            }
-            else
-            {
-                te = new Primitive.TextureEntry(Primitive.TextureEntry.WHITE_TEXTURE);
-            }
+            var te = GetEditableTextureEntry(sim, localId);
 
             Primitive.TextureEntryFace face;
             var faceLabel = faceIndex < 0 ? "default" : $"face {faceIndex}";
@@ -464,6 +507,7 @@ internal sealed partial class BotSession
             }
 
             client.Objects.SetTextures(sim, localId, te);
+            RememberTextureEdit(localId, te);
             return Task.FromResult(BotToolResult.OkResult($"Applied UV preset '{preset}' to {faceLabel} of prim {localId}."));
         }, cancellationToken).ConfigureAwait(false);
     }
@@ -487,15 +531,7 @@ internal sealed partial class BotSession
                 return Task.FromResult(BotToolResult.Fail("No current simulator available."));
             }
 
-            Primitive.TextureEntry te;
-            if (sim.ObjectsPrimitives.TryGetValue(localId, out var prim) && prim.Textures != null)
-            {
-                te = new Primitive.TextureEntry(prim.Textures);
-            }
-            else
-            {
-                te = new Primitive.TextureEntry(Primitive.TextureEntry.WHITE_TEXTURE);
-            }
+            var te = GetEditableTextureEntry(sim, localId);
 
             Primitive.TextureEntryFace face;
             var faceLabel = faceIndex < 0 ? "default" : $"face {faceIndex}";
@@ -518,6 +554,7 @@ internal sealed partial class BotSession
             face.RepeatV = repeat;
 
             client.Objects.SetTextures(sim, localId, te);
+            RememberTextureEdit(localId, te);
             return Task.FromResult(BotToolResult.OkResult($"Set tiling to {repeat:F2}x{repeat:F2} on {faceLabel} of prim {localId}."));
         }, cancellationToken).ConfigureAwait(false);
     }
@@ -542,15 +579,7 @@ internal sealed partial class BotSession
                 return Task.FromResult(BotToolResult.Fail("No current simulator available."));
             }
 
-            Primitive.TextureEntry te;
-            if (sim.ObjectsPrimitives.TryGetValue(localId, out var prim) && prim.Textures != null)
-            {
-                te = new Primitive.TextureEntry(prim.Textures);
-            }
-            else
-            {
-                te = new Primitive.TextureEntry(Primitive.TextureEntry.WHITE_TEXTURE);
-            }
+            var te = GetEditableTextureEntry(sim, localId);
 
             Primitive.TextureEntryFace face;
             var faceLabel = faceIndex < 0 ? "default" : $"face {faceIndex}";
@@ -573,6 +602,7 @@ internal sealed partial class BotSession
             face.RepeatV = repeatV;
 
             client.Objects.SetTextures(sim, localId, te);
+            RememberTextureEdit(localId, te);
             return Task.FromResult(BotToolResult.OkResult($"Set tiling to U={repeatU:F2}, V={repeatV:F2} on {faceLabel} of prim {localId}."));
         }, cancellationToken).ConfigureAwait(false);
     }
@@ -912,7 +942,13 @@ internal sealed partial class BotSession
             flexible,
             light,
             sculpt,
-            freshness);
+            freshness,
+            string.IsNullOrWhiteSpace(prim.Text) ? null : prim.Text,
+            prim.IsAttachment,
+            // The colour and opacity the floating text is drawn in, for whoever renders it
+            string.IsNullOrWhiteSpace(prim.Text)
+                ? null
+                : new PrimTextColorInfo(prim.TextColor.R, prim.TextColor.G, prim.TextColor.B, prim.TextColor.A));
     }
 
     public async Task<BotToolResult> SelectPrimAsync(uint localId, bool automaticDeselect, CancellationToken cancellationToken)
@@ -1084,17 +1120,24 @@ internal sealed partial class BotSession
             return PrimQueryResult.FailResult("name is required.");
         }
 
-        return await ExecuteLockedAsync((client, _) =>
+        return await ExecuteLockedAsync(async (client, token) =>
         {
             var sim = client.Network.CurrentSim;
             if (sim == null)
             {
-                return Task.FromResult(PrimQueryResult.FailResult("No current simulator available."));
+                return PrimQueryResult.FailResult("No current simulator available.");
             }
 
             var limit = Math.Clamp(maxResults, 1, 500);
             var comparison = caseSensitive ? StringComparison.Ordinal : StringComparison.OrdinalIgnoreCase;
             var at = client.Self.SimPosition;
+
+            // A name search over a cache that has no names finds nothing: load the names of the
+            // nearest root objects first (the helper caps how many it asks for per call).
+            var unnamedRoots = sim.ObjectsPrimitives.Values
+                .Where(p => p != null && p.ParentID == 0 && !p.IsAttachment && p.Properties == null)
+                .OrderBy(p => Vector3.Distance(at, p.Position));
+            await EnsurePrimNamesAsync(client, sim, unnamedRoots, token).ConfigureAwait(false);
 
             var prims = sim.ObjectsPrimitives.Values
                 .Where(p => !string.IsNullOrWhiteSpace(p.Properties?.Name)
@@ -1105,39 +1148,149 @@ internal sealed partial class BotSession
                 .Take(limit)
                 .ToList();
 
-            return Task.FromResult(PrimQueryResult.OkResult(prims, $"Matched {prims.Count} prim(s)."));
+            return PrimQueryResult.OkResult(prims, $"Matched {prims.Count} prim(s).");
         }, cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task<PrimQueryResult> ListNearbyPrimsAsync(float radiusMeters, int maxResults, CancellationToken cancellationToken)
+    public async Task<PrimQueryResult> ListNearbyPrimsAsync(
+        float radiusMeters,
+        int maxResults,
+        bool includeAttachments,
+        bool rootsOnly,
+        string? nameContains,
+        bool loadNames,
+        CancellationToken cancellationToken)
     {
         if (radiusMeters <= 0f)
         {
             return PrimQueryResult.FailResult("radiusMeters must be greater than 0.");
         }
 
-        return await ExecuteLockedAsync((client, _) =>
+        return await ExecuteLockedAsync(async (client, token) =>
         {
             var sim = client.Network.CurrentSim;
             if (sim == null)
             {
-                return Task.FromResult(PrimQueryResult.FailResult("No current simulator available."));
+                return PrimQueryResult.FailResult("No current simulator available.");
             }
 
             var limit = Math.Clamp(maxResults, 1, 500);
             var radius = Math.Clamp(radiusMeters, 0.1f, 4096f);
             var at = client.Self.SimPosition;
 
-            var prims = sim.ObjectsPrimitives.Values
-                .Select(p => ToPrimSummary(p, at))
-                .Where(p => p.DistanceMeters <= radius)
-                .OrderBy(p => p.DistanceMeters)
-                .ThenBy(p => p.LocalId)
+            var needle = string.IsNullOrWhiteSpace(nameContains) ? null : nameContains.Trim();
+            var candidates = sim.ObjectsPrimitives.Values
+                .Where(p => p != null)
+                // Attachments carry positions relative to their wearer, so they never pass a
+                // distance filter; include them explicitly when asked (distance reported as 0).
+                .Where(p => includeAttachments || !p.IsAttachment)
+                .Where(p => !rootsOnly || p.ParentID == 0 || p.IsAttachment)
+                .Where(p => p.IsAttachment || Vector3.Distance(at, p.Position) <= radius)
+                .OrderBy(p => p.IsAttachment ? 0f : Vector3.Distance(at, p.Position))
+                .ThenBy(p => p.LocalID)
+                .ToList();
+
+            var namesLoaded = 0;
+            if (loadNames)
+            {
+                // With a name filter every candidate needs its name; without one only the rows returned do.
+                var needNames = needle == null ? candidates.Take(limit) : candidates;
+                namesLoaded = await EnsurePrimNamesAsync(client, sim, needNames, token).ConfigureAwait(false);
+            }
+
+            var prims = candidates
+                .Select(p => p.IsAttachment ? ToPrimSummary(p, p.Position) : ToPrimSummary(p, at))
+                .Where(p => needle == null
+                            || (p.Name?.Contains(needle, StringComparison.OrdinalIgnoreCase) ?? false)
+                            || (p.Description?.Contains(needle, StringComparison.OrdinalIgnoreCase) ?? false)
+                            || (p.HoverText?.Contains(needle, StringComparison.OrdinalIgnoreCase) ?? false))
                 .Take(limit)
                 .ToList();
 
-            return Task.FromResult(PrimQueryResult.OkResult(prims, $"Found {prims.Count} nearby prim(s) within {radius:F2}m."));
+            var unnamed = prims.Count(p => p.Name == null);
+            return PrimQueryResult.OkResult(
+                prims,
+                $"Found {prims.Count} nearby prim(s) within {radius:F2}m."
+                + (namesLoaded > 0 ? $" Loaded names for {namesLoaded}." : string.Empty)
+                + (unnamed > 0 ? $" {unnamed} have no name yet." : string.Empty));
         }, cancellationToken).ConfigureAwait(false);
+    }
+
+    private static readonly TimeSpan PrimNameFetchTimeout = TimeSpan.FromSeconds(2.5);
+    private static readonly TimeSpan PrimNameRequestCooldown = TimeSpan.FromSeconds(30);
+    private const int PrimNameFetchMaxPerCall = 300;
+    private readonly ConcurrentDictionary<UUID, DateTimeOffset> _primNameRequestedAtByObjectId = new();
+
+    // Names and descriptions are not part of object updates; a viewer asks for them when the
+    // pointer hovers an object. Ask for the ones we lack (a properties-family request, so
+    // nothing gets selected and no edit beam shows) and wait briefly for the replies.
+    private async Task<int> EnsurePrimNamesAsync(GridClient client, Simulator sim, IEnumerable<Primitive> prims, CancellationToken cancellationToken)
+    {
+        var now = DateTimeOffset.UtcNow;
+        if (_primNameRequestedAtByObjectId.Count > 5000)
+        {
+            _primNameRequestedAtByObjectId.Clear();
+        }
+
+        var pending = new Dictionary<UUID, Primitive>();
+        foreach (var prim in prims)
+        {
+            if (prim == null || prim.ID == UUID.Zero || prim.Properties != null)
+            {
+                continue;
+            }
+
+            if (_primNameRequestedAtByObjectId.TryGetValue(prim.ID, out var requestedAt)
+                && now - requestedAt < PrimNameRequestCooldown)
+            {
+                continue;
+            }
+
+            pending[prim.ID] = prim;
+            if (pending.Count >= PrimNameFetchMaxPerCall)
+            {
+                break;
+            }
+        }
+
+        if (pending.Count == 0)
+        {
+            return 0;
+        }
+
+        void OnObjectPropertiesFamily(object? sender, ObjectPropertiesFamilyEventArgs e)
+        {
+            if (!ReferenceEquals(e.Simulator, sim) || !pending.TryGetValue(e.Properties.ObjectID, out var prim))
+            {
+                return;
+            }
+
+            prim.Properties ??= new Primitive.ObjectProperties();
+            prim.Properties.SetFamilyProperties(e.Properties);
+            _primPropertiesRefreshedAtByObjectId[prim.ID] = DateTimeOffset.UtcNow;
+        }
+
+        client.Objects.ObjectPropertiesFamily += OnObjectPropertiesFamily;
+        try
+        {
+            foreach (var prim in pending.Values)
+            {
+                _primNameRequestedAtByObjectId[prim.ID] = now;
+                client.Objects.RequestObjectPropertiesFamily(sim, prim.ID);
+            }
+
+            var deadline = now + PrimNameFetchTimeout;
+            while (DateTimeOffset.UtcNow < deadline && pending.Values.Any(prim => prim.Properties == null))
+            {
+                await Task.Delay(100, cancellationToken).ConfigureAwait(false);
+            }
+        }
+        finally
+        {
+            client.Objects.ObjectPropertiesFamily -= OnObjectPropertiesFamily;
+        }
+
+        return pending.Values.Count(prim => prim.Properties != null);
     }
 
     public async Task<BotToolResult> SetPrimNameAsync(uint localId, string name, CancellationToken cancellationToken)
@@ -1201,7 +1354,7 @@ internal sealed partial class BotSession
             }
 
             client.Objects.LinkPrims(sim, localIds);
-            return Task.FromResult(BotToolResult.OkResult($"Link request sent for prims: {string.Join(",", localIds)}."));
+            return Task.FromResult(BotToolResult.OkResult($"Link request sent for prims: {string.Join(",", localIds)} (the first one is the root)."));
         }, cancellationToken).ConfigureAwait(false);
     }
 
@@ -1391,7 +1544,10 @@ internal sealed partial class BotSession
             prim.Position.X,
             prim.Position.Y,
             prim.Position.Z,
-            Vector3.Distance(at, prim.Position));
+            Vector3.Distance(at, prim.Position),
+            prim.IsAttachment,
+            string.IsNullOrWhiteSpace(prim.Text) ? null : prim.Text,
+            string.IsNullOrWhiteSpace(prim.Properties?.Description) ? null : prim.Properties!.Description);
     }
 
     private async Task<Primitive?> WaitForCreatedPrimAsync(
@@ -1551,7 +1707,10 @@ internal sealed record PrimSummary(
     float PositionX,
     float PositionY,
     float PositionZ,
-    float DistanceMeters);
+    float DistanceMeters,
+    bool IsAttachment = false,
+    string? HoverText = null,
+    string? Description = null);
 
 internal sealed record PrimInfo(
     uint LocalId,
@@ -1584,7 +1743,13 @@ internal sealed record PrimInfo(
     PrimFlexibleInfo? Flexible,
     PrimLightInfo? Light,
     PrimSculptInfo? Sculpt,
-    PrimPropertyFreshnessInfo Freshness);
+    PrimPropertyFreshnessInfo Freshness,
+    string? HoverText = null,
+    bool IsAttachment = false,
+    PrimTextColorInfo? HoverTextColor = null);
+
+// Colour of a prim's floating text, each component 0..1 (alpha 1 = opaque).
+internal sealed record PrimTextColorInfo(float R, float G, float B, float A);
 
 internal sealed record PrimShapeDetail(
     string PathCurve,

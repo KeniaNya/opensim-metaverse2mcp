@@ -353,6 +353,7 @@ internal sealed partial class BotSession : IDisposable
             client.Self.ChatFromSimulator += OnChatFromSimulator;
             EnsureSocialImHookRegistered(client);
             EnsureScriptDialogHookRegistered(client);
+            client.Avatars.AvatarAnimation += OnAvatarAnimationForSenses;
             client.Friends.FriendshipOffered += OnFriendshipOffered;
             client.Inventory.InventoryObjectOffered += OnInventoryObjectOffered;
             client.Objects.ObjectUpdate += OnWorldObjectUpdateForEventStream;
@@ -361,6 +362,7 @@ internal sealed partial class BotSession : IDisposable
             client.Grid.CoarseLocationUpdate += OnCoarseLocationUpdateForAgentLocator;
             client.Self.AlertMessage += OnSelfAlertMessage;
             client.Self.TeleportProgress += OnSelfTeleportProgress;
+            client.Appearance.AppearanceSet += OnAppearanceSetTrimMemory;
             client.Network.RegisterCallback(PacketType.TeleportFailed, OnRawTeleportFailedPacket);
             client.Network.RegisterEventCallback("TeleportFailed", OnRawTeleportFailedCapsEvent);
             
@@ -1733,6 +1735,7 @@ internal sealed partial class BotSession : IDisposable
         try { client.Self.IM -= OnSocialInstantMessage; } catch { }
         try { client.Self.ScriptDialog -= OnScriptDialogReceived; } catch { }
         try { client.Self.ScriptQuestion -= OnScriptQuestionReceived; } catch { }
+        try { client.Avatars.AvatarAnimation -= OnAvatarAnimationForSenses; } catch { }
         try { client.Self.ChatFromSimulator -= OnChatFromSimulator; } catch { }
         try { client.Friends.FriendshipOffered -= OnFriendshipOffered; } catch { }
         try { client.Inventory.InventoryObjectOffered -= OnInventoryObjectOffered; } catch { }

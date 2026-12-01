@@ -1868,7 +1868,7 @@ internal sealed partial class BotSession
         return merged;
     }
 
-    public async Task<BotToolResult> AppearanceAttachItemAsync(string itemId, string? attachmentPoint, bool replace, CancellationToken cancellationToken)
+    public async Task<BotToolResult> AppearanceAttachItemAsync(string itemId, string? attachmentPoint, bool replace, bool persist, CancellationToken cancellationToken)
     {
         if (!UUID.TryParse(itemId, out var itemUuid))
         {
@@ -1896,22 +1896,42 @@ internal sealed partial class BotSession
                 point = invAttachment.AttachmentPoint;
             }
 
+            if (persist)
+            {
+                // Going through the Current Outfit Folder records a link, so the
+                // attachment survives relogin like one made from a viewer.
+                var cof = GetSharedCurrentOutfitFolder(client);
+                await cof.AttachAsync(item, point, replace, token).ConfigureAwait(false);
+                return BotToolResult.OkResult($"Attach request sent for item {item.UUID} on point {point} (replace={replace}) via Current Outfit Folder; it will persist across relogin.");
+            }
+
             client.Appearance.Attach(item, point, replace);
-            return BotToolResult.OkResult($"Attach request sent for item {item.UUID} on point {point} (replace={replace}).");
+            return BotToolResult.OkResult($"Attach request sent for item {item.UUID} on point {point} (replace={replace}); not recorded in the outfit, so it drops on relogin.");
         }, cancellationToken).ConfigureAwait(false);
     }
 
-    public async Task<BotToolResult> AppearanceDetachItemAsync(string itemId, CancellationToken cancellationToken)
+    public async Task<BotToolResult> AppearanceDetachItemAsync(string itemId, bool persist, CancellationToken cancellationToken)
     {
         if (!UUID.TryParse(itemId, out var itemUuid))
         {
             return BotToolResult.Fail("itemId is not a valid UUID.");
         }
 
-        return await ExecuteLockedAsync((client, _) =>
+        return await ExecuteLockedAsync(async (client, token) =>
         {
+            if (persist)
+            {
+                var item = await ResolveInventoryItemAsync(client, itemUuid, token).ConfigureAwait(false);
+                if (item != null)
+                {
+                    var cof = GetSharedCurrentOutfitFolder(client);
+                    await cof.DetachAsync(item, token).ConfigureAwait(false);
+                    return BotToolResult.OkResult($"Detach request sent for item {itemUuid} via Current Outfit Folder (outfit link removed).");
+                }
+            }
+
             client.Appearance.Detach(itemUuid);
-            return Task.FromResult(BotToolResult.OkResult($"Detach request sent for item {itemUuid}."));
+            return BotToolResult.OkResult($"Detach request sent for item {itemUuid}.");
         }, cancellationToken).ConfigureAwait(false);
     }
 
@@ -2443,17 +2463,81 @@ internal sealed partial class BotSession
             cancellationToken).ConfigureAwait(false);
     }
 
+    public async Task<BotToolResult> TaskInventoryAddAsync(
+        uint objectLocalId,
+        string inventoryItemId,
+        bool enableScript,
+        bool forceOverwrite,
+        bool allowMoveNoCopy,
+        CancellationToken cancellationToken)
+    {
+        return await CopyInventoryItemToTaskAsync(
+            objectLocalId,
+            inventoryItemId,
+            expectedKind: AnyTaskInventoryKind,
+            enableScript,
+            forceOverwrite,
+            cancellationToken,
+            allowMoveNoCopy).ConfigureAwait(false);
+    }
+
+    public async Task<BotToolResult> TaskInventoryRemoveAsync(
+        uint objectLocalId,
+        string taskItemId,
+        string? objectId,
+        CancellationToken cancellationToken)
+    {
+        if (!UUID.TryParse(taskItemId, out var taskItemUuid))
+        {
+            return BotToolResult.Fail("taskItemId is not a valid UUID.");
+        }
+
+        return await ExecuteLockedAsync(async (client, token) =>
+        {
+            var sim = client.Network.CurrentSim;
+            if (sim == null)
+            {
+                return BotToolResult.Fail("No current simulator available.");
+            }
+
+            if (!TryResolveTaskInventoryObject(sim, objectLocalId, objectId, out var objectUuid, out var localId, out var resolveError))
+            {
+                return BotToolResult.Fail(resolveError ?? "Unable to resolve object reference.");
+            }
+
+            var taskEntries = await client.Inventory
+                .GetTaskInventoryAsync(objectUuid, localId, sim, token)
+                .ConfigureAwait(false);
+
+            var taskItem = taskEntries.OfType<InventoryItem>().FirstOrDefault(i => i.UUID == taskItemUuid);
+            if (taskItem == null)
+            {
+                return BotToolResult.Fail($"Task inventory item {taskItemUuid} was not found on object localId={localId}, objectId={objectUuid}.");
+            }
+
+            client.Inventory.RemoveTaskInventory(localId, taskItem.UUID, sim);
+            return BotToolResult.OkResult(
+                $"Requested removal of task-inventory item '{taskItem.Name}' ({taskItem.UUID}, {taskItem.AssetType}) from object localId={localId}, objectId={objectUuid}. The item is deleted, not returned to agent inventory.");
+        }, cancellationToken).ConfigureAwait(false);
+    }
+
+    private const string AnyTaskInventoryKind = "any";
+
     private async Task<BotToolResult> CopyInventoryItemToTaskAsync(
         uint objectLocalId,
         string inventoryItemId,
         string expectedKind,
         bool enableScript,
         bool forceOverwrite,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken,
+        bool allowMoveNoCopy = true)
     {
+        var anyKind = expectedKind == AnyTaskInventoryKind;
         if (!UUID.TryParse(inventoryItemId, out var inventoryItemUuid))
         {
-            return BotToolResult.Fail(expectedKind == "script"
+            return BotToolResult.Fail(anyKind
+                ? "inventoryItemId is not a valid UUID."
+                : expectedKind == "script"
                 ? "inventoryScriptItemId is not a valid UUID."
                 : "inventoryNotecardItemId is not a valid UUID.");
         }
@@ -2479,9 +2563,23 @@ internal sealed partial class BotSession
 
             var isScript = item.AssetType == AssetType.LSLText && item.InventoryType == InventoryType.LSL;
             var isNotecard = item.AssetType == AssetType.Notecard && item.InventoryType == InventoryType.Notecard;
-            var kind = isScript ? "script" : isNotecard ? "notecard" : "unsupported";
+            var kind = isScript ? "script" : isNotecard ? "notecard" : anyKind ? item.AssetType.ToString() : "unsupported";
 
-            if (!string.Equals(kind, expectedKind, StringComparison.Ordinal))
+            if (anyKind)
+            {
+                if (item.AssetType is AssetType.Link or AssetType.LinkFolder)
+                {
+                    return BotToolResult.Fail($"Inventory item {item.UUID} is a link; pass the item it points to.");
+                }
+
+                // Dropping a no-copy item into an object moves it out of agent inventory.
+                if (!allowMoveNoCopy && (item.Permissions.OwnerMask & PermissionMask.Copy) == 0)
+                {
+                    return BotToolResult.Fail(
+                        $"Inventory item '{item.Name}' ({item.UUID}) is no-copy: adding it would move the only copy into the object. Pass allowMoveNoCopy=true to do that.");
+                }
+            }
+            else if (!string.Equals(kind, expectedKind, StringComparison.Ordinal))
             {
                 return BotToolResult.Fail(
                     expectedKind == "script"
@@ -2518,7 +2616,7 @@ internal sealed partial class BotSession
                 : client.Inventory.UpdateTaskInventory(objectLocalId, item, sim, only_mod_meta: true);
 
             return BotToolResult.OkResult(
-                $"Requested {kind} copy to object {objectLocalId}; transactionId={transaction}, forceOverwrite={forceOverwrite}, removed={removedCount}" +
+                $"Requested {kind} copy{(anyKind ? $" of '{item.Name}'" : string.Empty)} to object {objectLocalId}; transactionId={transaction}, forceOverwrite={forceOverwrite}, removed={removedCount}" +
                 (kind == "script" ? $", enableScript={enableScript}." : "."));
         }, cancellationToken).ConfigureAwait(false);
     }
@@ -4031,6 +4129,12 @@ internal sealed partial class BotSession
                     .ConfigureAwait(false);
             }
 
+            if (parsedAssetType == AssetType.Notecard || parsedInventoryType == InventoryType.Notecard)
+            {
+                return await UploadNotecardInventoryItemAsync(client, data, name, description ?? string.Empty, folderUuid, token)
+                    .ConfigureAwait(false);
+            }
+
             var result = await client.Inventory
                 .RequestCreateItemFromAssetAsync(
                     data,
@@ -4054,6 +4158,67 @@ internal sealed partial class BotSession
                 data.Length,
                 $"Uploaded {data.Length} bytes as {parsedAssetType}/{parsedInventoryType} into folder {folderUuid}.");
         }, cancellationToken).ConfigureAwait(false);
+    }
+
+    // Notecards are not accepted by the generic new-file upload: like a viewer, create an
+    // empty notecard item first and then upload its body through the notecard capability.
+    private static async Task<AssetTransferResult> UploadNotecardInventoryItemAsync(
+        GridClient client,
+        byte[] data,
+        string name,
+        string description,
+        UUID folderUuid,
+        CancellationToken cancellationToken)
+    {
+        // Plain text is wrapped in the Linden notecard container; a source that already is
+        // one ("Linden text version ...") is uploaded as it is.
+        const string lindenHeader = "Linden text version";
+        var isLindenNotecard = data.Length >= lindenHeader.Length
+            && Encoding.ASCII.GetString(data, 0, lindenHeader.Length) == lindenHeader;
+        if (!isLindenNotecard)
+        {
+            var text = Encoding.UTF8.GetString(data);
+            if (text.Length > 0 && text[0] == '﻿')
+            {
+                text = text[1..];
+            }
+
+            var notecard = new AssetNotecard { BodyText = text.Replace("\r\n", "\n") };
+            notecard.Encode();
+            data = notecard.AssetData;
+        }
+
+        var createdItem = await client.Inventory
+            .CreateItemAsync(
+                folderUuid,
+                name,
+                description,
+                AssetType.Notecard,
+                UUID.Zero,
+                InventoryType.Notecard,
+                PermissionMask.All,
+                cancellationToken)
+            .ConfigureAwait(false);
+
+        if (createdItem == null || createdItem.UUID == UUID.Zero)
+        {
+            return AssetTransferResult.FailResult("Notecard item creation failed before upload.");
+        }
+
+        var upload = await client.Inventory
+            .RequestUploadNotecardAssetAsync(data, createdItem.UUID, cancellationToken)
+            .ConfigureAwait(false);
+
+        if (!upload.success)
+        {
+            return AssetTransferResult.FailResult($"Notecard upload failed for created item {createdItem.UUID}: {upload.status}");
+        }
+
+        return AssetTransferResult.OkResult(
+            createdItem.UUID.ToString(),
+            upload.assetID.ToString(),
+            data.Length,
+            $"Uploaded {data.Length} bytes as notecard into folder {folderUuid} (item={createdItem.UUID}, status='{upload.status}').");
     }
 
     private static async Task<AssetTransferResult> UploadScriptInventoryItemAsync(
@@ -4319,7 +4484,10 @@ internal sealed partial class BotSession
 
         return await ExecuteLockedAsync(async (client, token) =>
         {
-            var asset = await client.Assets.RequestAssetAsync(assetUuid, parsedAssetType, true, token).ConfigureAwait(false);
+            // Meshes are only served by the mesh capability, not by the generic asset request.
+            Asset? asset = parsedAssetType == AssetType.Mesh
+                ? await client.Assets.RequestMeshAsync(assetUuid, token).ConfigureAwait(false)
+                : await client.Assets.RequestAssetAsync(assetUuid, parsedAssetType, true, token).ConfigureAwait(false);
             if (asset?.AssetData == null)
             {
                 return AssetDownloadResult.FailResult($"Unable to download asset {assetUuid} as type {parsedAssetType}.");
