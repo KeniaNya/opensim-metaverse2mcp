@@ -181,7 +181,7 @@ internal sealed partial class BotSession
 
             var totalPrimitiveCount = context.Document.Meshes.Sum(m => m.Primitives.Count);
             var trianglePrimitiveCount = context.Document.Meshes.Sum(m => m.Primitives.Count(p => p.Mode == GltfPrimitiveMode.Triangles));
-            var skippedPrimitiveCount = Math.Max(0, totalPrimitiveCount - build.Prims.Count);
+            var skippedPrimitiveCount = Math.Max(0, totalPrimitiveCount - build.Prims.Sum(p => p.Faces.Count));
 
             var estimatedBytes = 0;
             foreach (var prim in build.Prims)
@@ -300,6 +300,12 @@ internal sealed partial class BotSession
         for (var meshIndex = 0; meshIndex < document.Meshes.Count; meshIndex++)
         {
             var mesh = document.Meshes[meshIndex];
+            // One glTF mesh is one object and each of its primitives one material: in Second
+            // Life that is one mesh prim with a face per primitive, at most 8 faces to a prim
+            // (a mesh with more is continued in further prims). Until 2026-11-30 every
+            // primitive became a prim of its own, so nothing with several faces could be made.
+            ModelPrim? modelPrim = null;
+            var primCount = 0;
             for (var primitiveIndex = 0; primitiveIndex < mesh.Primitives.Count; primitiveIndex++)
             {
                 cancellationToken.ThrowIfCancellationRequested();
@@ -329,16 +335,6 @@ internal sealed partial class BotSession
                     }
                     indices = generated.ToArray();
                 }
-
-                var modelPrim = new ModelPrim
-                {
-                    ID = string.IsNullOrWhiteSpace(mesh.Name)
-                        ? $"mesh_{meshIndex}_prim_{primitiveIndex}"
-                        : $"{mesh.Name}_{primitiveIndex}",
-                    Position = Vector3.Zero,
-                    Scale = Vector3.One,
-                    Rotation = Quaternion.Identity
-                };
 
                 var modelFace = new ModelFace
                 {
@@ -411,7 +407,27 @@ internal sealed partial class BotSession
                     continue;
                 }
 
+                if (modelPrim != null && modelPrim.Faces.Count >= 8)
+                {
+                    NormalizePrimGeometry(modelPrim);
+                    prims.Add(modelPrim);
+                    modelPrim = null;
+                }
+
+                modelPrim ??= new ModelPrim
+                {
+                    ID = string.IsNullOrWhiteSpace(mesh.Name)
+                        ? $"mesh_{meshIndex}_prim_{primCount++}"
+                        : $"{mesh.Name}_{primCount++}",
+                    Position = Vector3.Zero,
+                    Scale = Vector3.One,
+                    Rotation = Quaternion.Identity
+                };
                 modelPrim.Faces.Add(modelFace);
+            }
+
+            if (modelPrim != null)
+            {
                 NormalizePrimGeometry(modelPrim);
                 prims.Add(modelPrim);
             }
