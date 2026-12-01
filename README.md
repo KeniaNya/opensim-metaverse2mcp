@@ -22,7 +22,7 @@ The server logs in the bot on startup (no separate login tool), then serves MCP 
 ## What it does
 
 - Uses `LibreMetaverse` (`3.1.8`) to connect to OpenSim/SL-compatible grids.
-- Routes avatar IM conversations to Opencode server sessions with [NOpenCode](https://github.com/ylvict/NOpenCode).
+- Routes avatar IM conversations to Opencode server sessions.
 - Uses MCP tools for avatar actions that the AI can invoke via Opencode.
 - Exposes MCP tools with the official C# MCP libraries:
   - `ModelContextProtocol`
@@ -160,6 +160,10 @@ This repository includes a starter project prompt file at `AGENTS.md`.
 Notes:
 - `MCP_TRANSPORT=sse` enables legacy SSE compatibility in the MCP HTTP transport.
 - This server always runs MCP over HTTP (streamable transport), not stdio.
+
+### Memory Usage
+
+Recommend `DOTNET_GCConserveMemory=7` is set to reduce memory usage. See this [https://github.com/opensim-stack/opensim-metaverse2mcp/issues/8](issue).
 
 ## Building and publishing
 

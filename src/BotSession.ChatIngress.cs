@@ -39,7 +39,14 @@ internal sealed partial class BotSession
         }
 
         if (e.IM.Dialog == InstantMessageDialog.MessageFromObject
-            && TryProcessSignalsInstantIngress(client, e.IM.FromAgentID, e.IM.FromAgentName, e.IM.Position, text))
+            && TryProcessSignalsInstantIngress(
+                client,
+                e.IM.IMSessionID,
+                e.IM.FromAgentID,
+                e.IM.FromAgentName,
+                e.IM.Position,
+                e.Simulator,
+                text))
         {
             return;
         }
@@ -532,7 +539,10 @@ internal sealed partial class BotSession
             return;
         }
 
-        TryProcessSignalsIngress(client, e, text);
+        if (TryProcessSignalsIngress(client, e, text))
+        {
+            return;
+        }
 
         if (!_receiveChatAllowedTypes.Contains(e.Type))
         {
