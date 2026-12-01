@@ -266,43 +266,7 @@ static string BuildCallToolArgumentErrorMessage(
 
 static void FilterListToolsResultInPlace(ListToolsResult result, McpToolAccessPolicy policy)
 {
-    var toolsProperty = result.GetType().GetProperty("Tools");
-    var toolsValue = toolsProperty?.GetValue(result);
-    if (toolsValue is not IEnumerable toolsEnumerable)
-    {
-        return;
-    }
-
-    var filtered = new List<object?>();
-    foreach (var tool in toolsEnumerable)
-    {
-        if (tool == null)
-        {
-            continue;
-        }
-
-        var nameProperty = tool.GetType().GetProperty("Name");
-        var nameValue = nameProperty?.GetValue(tool) as string;
-        if (policy.IsAllowed(nameValue))
-        {
-            filtered.Add(tool);
-        }
-    }
-
-    if (toolsProperty?.CanWrite == true)
-    {
-        toolsProperty.SetValue(result, filtered);
-        return;
-    }
-
-    if (toolsValue is IList toolsList)
-    {
-        toolsList.Clear();
-        foreach (var tool in filtered)
-        {
-            toolsList.Add(tool);
-        }
-    }
+   result.Tools = result.Tools.Where(tool => policy.IsAllowed(tool.Name)).ToList();
 }
 
 internal sealed class McpToolAccessPolicy
