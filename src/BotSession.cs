@@ -362,6 +362,7 @@ internal sealed partial class BotSession : IDisposable
             client.Grid.CoarseLocationUpdate += OnCoarseLocationUpdateForAgentLocator;
             client.Self.AlertMessage += OnSelfAlertMessage;
             client.Self.TeleportProgress += OnSelfTeleportProgress;
+            client.Appearance.AppearanceSet += OnAppearanceSetTrimMemory;
             client.Network.RegisterCallback(PacketType.TeleportFailed, OnRawTeleportFailedPacket);
             client.Network.RegisterEventCallback("TeleportFailed", OnRawTeleportFailedCapsEvent);
             
